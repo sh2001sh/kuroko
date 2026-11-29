@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>kuroko Session Handoff</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <header>
+    <svg width="24" height="24" viewBox="0 0 256 256" fill="none" aria-hidden="true">
+      <rect x="8" y="8" width="240" height="240" rx="58" fill="#0B0B0D" stroke="#3F3F46" stroke-width="6" />
+      <path d="M58 70 C58 60.06 66.06 52 76 52 H122 C122 114 98 164 58 202 V70 Z" fill="#FFFFFF" />
+      <path d="M198 186 C198 195.94 189.94 204 180 204 H134 C134 142 158 92 198 54 V186 Z" fill="#8A8A94" />
+    </svg>
+    <span class="badge">kuroko</span>
+    <span class="title">Single-Site Handoff · 单站移交</span>
+  </header>
+
+  <main>
+    <div class="card">
+      <div class="label">Current Site (Single Origin)</div>
+      <div id="site-origin" class="mono">Detecting active tab...</div>
+    </div>
+
+    <label class="field">
+      <span class="label">One-Time Pairing Code (from <code>kuroko browser handoff</code>)</span>
+      <input
+        id="pairing-code"
+        type="password"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder="kuroko-handoff:127.0.0.1:xxxxx:..."
+      />
+    </label>
+
+    <label class="checkbox-row">
+      <input id="include-ls" type="checkbox" checked />
+      <span>Include <code>localStorage</code> for this origin</span>
+    </label>
+
+    <button id="handoff-btn" type="button">Handoff This Site to kuroko</button>
+
+    <div id="status" class="status" role="status"></div>
+  </main>
+
+  <script src="popup.js"></script>
+</body>
+</html>

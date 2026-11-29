@@ -1,0 +1,38 @@
+# Example zero-plaintext declarative outbound API plugin
+# Drop into ~/.kuroko/plugins/resend-api.yaml to hot-load without restarting Agent sessions
+name: resend-api
+version: 0.1.0
+summary: Resend Email API via zero-plaintext Vault credential injection
+base_url: https://api.resend.com
+auth:
+  type: bearer
+  vault_key: RESEND_API_KEY
+actions:
+  - name: list-domains
+    risk: read
+    method: GET
+    path: /domains
+    summary: List verified sending domains
+    params: []
+  - name: send-email
+    risk: act
+    method: POST
+    path: /emails
+    summary: Send a transactional email
+    params:
+      - name: from
+        required: true
+        in: body
+        description: Verified sender address
+      - name: to
+        required: true
+        in: body
+        description: Recipient email address
+      - name: subject
+        required: true
+        in: body
+        description: Email subject line
+      - name: text
+        required: true
+        in: body
+        description: Plain text email body

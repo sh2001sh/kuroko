@@ -1,0 +1,38 @@
+name: slack-api
+version: 0.1.0
+summary: Slack Web API (Auth, Channels & Messaging) via zero-plaintext Bot Token injection
+base_url: https://slack.com
+auth:
+  type: bearer
+  vault_key: SLACK_BOT_TOKEN
+actions:
+  - name: auth-test
+    risk: read
+    method: POST
+    path: /api/auth.test
+    summary: Verify Bot Token identity and workspace
+    params: []
+  - name: list-channels
+    risk: read
+    method: GET
+    path: /api/conversations.list
+    summary: List public channels in workspace
+    params:
+      - name: limit
+        required: false
+        in: query
+        description: Max channels to return
+  - name: post-message
+    risk: act
+    method: POST
+    path: /api/chat.postMessage
+    summary: Post a message to a Slack channel
+    params:
+      - name: channel
+        required: true
+        in: body
+        description: Target channel ID (e.g. C01234567)
+      - name: text
+        required: true
+        in: body
+        description: Message text

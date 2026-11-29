@@ -1,0 +1,22 @@
+{
+  "manifest_version": 3,
+  "name": "kuroko Session Handoff",
+  "version": "0.2.0",
+  "description": "Single-domain, one-time session handoff from your main browser to an isolated local kuroko browser profile.",
+  "permissions": [
+    "activeTab",
+    "cookies",
+    "scripting"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*",
+    "http://*/*"
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "kuroko Session Handoff"
+  }
+}

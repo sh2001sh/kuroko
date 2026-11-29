@@ -1,0 +1,29 @@
+{
+  "name": "@kuroko/cli",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "kuroko": "./dist/bin.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/**/*.test.js"
+  },
+  "dependencies": {
+    "@kuroko/connectors": "workspace:*",
+    "@kuroko/core": "workspace:*",
+    "@kuroko/daemon": "workspace:*",
+    "@kuroko/host-bridge": "workspace:*",
+    "@kuroko/vault": "workspace:*"
+  }
+}

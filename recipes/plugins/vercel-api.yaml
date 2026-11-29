@@ -1,0 +1,32 @@
+name: vercel-api
+version: 0.1.0
+summary: Vercel Projects & Deployments API via zero-plaintext Vault token injection
+base_url: https://api.vercel.com
+auth:
+  type: bearer
+  vault_key: VERCEL_TOKEN
+actions:
+  - name: list-projects
+    risk: read
+    method: GET
+    path: /v9/projects
+    summary: List Vercel projects
+    params:
+      - name: limit
+        required: false
+        in: query
+        description: Max projects to return
+  - name: list-deployments
+    risk: read
+    method: GET
+    path: /v6/deployments
+    summary: List recent deployments
+    params:
+      - name: projectId
+        required: false
+        in: query
+        description: Optional project ID filter
+      - name: limit
+        required: false
+        in: query
+        description: Max deployments to return

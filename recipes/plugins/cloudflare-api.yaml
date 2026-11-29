@@ -1,0 +1,34 @@
+name: cloudflare-api
+version: 0.1.0
+summary: Cloudflare API (Zones, DNS & Token verification) via Vault Bearer injection
+base_url: https://api.cloudflare.com
+auth:
+  type: bearer
+  vault_key: CLOUDFLARE_API_TOKEN
+actions:
+  - name: verify-token
+    risk: read
+    method: GET
+    path: /client/v4/user/tokens/verify
+    summary: Verify active Cloudflare API token status
+    params: []
+  - name: list-zones
+    risk: read
+    method: GET
+    path: /client/v4/zones
+    summary: List DNS zones in account
+    params:
+      - name: name
+        required: false
+        in: query
+        description: Optional domain filter
+  - name: list-dns-records
+    risk: read
+    method: GET
+    path: /client/v4/zones/{zone_id}/dns_records
+    summary: List DNS records for a specific zone
+    params:
+      - name: zone_id
+        required: true
+        in: path
+        description: Cloudflare Zone ID

@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 300" fill="none">
+  <defs>
+    <linearGradient id="b-surface" x1="0" y1="0" x2="1200" y2="300" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F7F7F8" />
+    </linearGradient>
+    <linearGradient id="b-tile" x1="16" y1="8" x2="136" y2="140" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#19191D" />
+      <stop offset="55%" stop-color="#0B0B0D" />
+      <stop offset="100%" stop-color="#050506" />
+    </linearGradient>
+    <linearGradient id="b-drape" x1="136" y1="68" x2="198" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A1A1AA" />
+      <stop offset="100%" stop-color="#52525B" />
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="300" rx="24" fill="url(#b-surface)" />
+  <rect x="1" y="1" width="1198" height="298" rx="23" stroke="#E5E5EA" stroke-width="1.5" />
+
+  <!-- Original Sculptural Veil Mark (scaled cleanly from 256x256 into 144x144) -->
+  <g transform="translate(88, 78) scale(0.5625)">
+    <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#b-tile)" />
+    <rect x="9.5" y="9.5" width="237" height="237" rx="56.5" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="2.6" />
+    <path d="M58 70 C58 60.06 66.06 52 76 52 H122 C122 114 98 164 58 202 V70 Z" fill="#FFFFFF" />
+    <path d="M198 186 C198 195.94 189.94 204 180 204 H134 C134 142 158 92 198 54 V186 Z" fill="url(#b-drape)" />
+  </g>
+
+  <!-- Minimalist Editorial Wordmark -->
+  <text x="272" y="142" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Segoe UI', sans-serif" font-size="64" font-weight="700" letter-spacing="-2.6" fill="#09090B">kuroko</text>
+  <text x="274" y="186" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Segoe UI', sans-serif" font-size="19" font-weight="400" fill="#6E6E73">Local-first personal identity, hot-pluggable context &amp; zero-plaintext runtime.</text>
+
+  <!-- Quiet Architectural Metadata Footer -->
+  <text x="274" y="226" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="12.5" font-weight="500" letter-spacing="0.04em" fill="#8E8E93">VAULT  ·  ISOLATED CDP  ·  CONTEXT PACKS  ·  YAML &amp; EXEC PLUGINS</text>
+</svg>

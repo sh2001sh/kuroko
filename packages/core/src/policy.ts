@@ -1,0 +1,451 @@
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import YAML from 'yaml';
+import type { KurokoPaths } from './paths.js';
+
+export interface KurokoPolicy {
+  browser: {
+    allowed_schemes: string[];
+    block_private_networks: boolean;
+    allow_hosts: string[];
+    block_url_patterns: string[];
+    /** Alias supported for backward compatibility with v1.0 spec */
+    block_domains?: string[];
+    oauth_url_patterns: string[];
+    /** Alias supported for backward compatibility with v1.0 spec */
+    oauth_domains?: string[];
+    require_oauth_summary: boolean;
+  };
+  redaction: {
+    enabled: boolean;
+    min_entropy_length: number;
+    min_shannon_entropy: number;
+    hex_sensitive_min_length: number;
+    extra_patterns: string[];
+  };
+  actions: {
+    allow_env_write: boolean;
+    require_gitignore_for_env: boolean;
+  };
+}
+
+export const DEFAULT_POLICY: KurokoPolicy = {
+  browser: {
+    allowed_schemes: ['http', 'https'],
+    block_private_networks: true,
+    allow_hosts: [],
+    block_url_patterns: [
+      '*.chase.com',
+      '*.bankofamerica.com',
+      '1password.com',
+      '*.1password.com',
+      'bitwarden.com',
+      '*.bitwarden.com',
+      'github.com/settings/tokens',
+      'myaccount.google.com/security',
+    ],
+    oauth_url_patterns: [
+      'accounts.google.com',
+      'github.com/login/oauth',
+      'login.microsoftonline.com',
+      'auth0.com/authorize',
+    ],
+    require_oauth_summary: true,
+  },
+  redaction: {
+    enabled: true,
+    min_entropy_length: 24,
+    min_shannon_entropy: 4.2,
+    hex_sensitive_min_length: 32,
+    extra_patterns: [
+      'sk-[a-zA-Z0-9_-]{20,}',
+      'gh[pousr]_[a-zA-Z0-9]{36}',
+      'github_pat_[a-zA-Z0-9_]{22,}',
+      're_[a-zA-Z0-9]{20,}',
+      'AKIA[0-9A-Z]{16}',
+      'xox[baprs]-[a-zA-Z0-9-]{10,}',
+      'sk_(?:live|test)_[a-zA-Z0-9]{20,}',
+      'rk_(?:live|test)_[a-zA-Z0-9]{20,}',
+      'whsec_[a-zA-Z0-9]{20,}',
+      'AIza[0-9A-Za-z_-]{35}',
+    ],
+  },
+  actions: {
+    allow_env_write: true,
+    require_gitignore_for_env: true,
+  },
+};
+
+export interface UrlPolicyDecision {
+  allowed: boolean;
+  isOAuth: boolean;
+  blockedReason?: string;
+  matchedPattern?: string;
+}
+
+export function loadPolicy(paths: KurokoPaths): KurokoPolicy {
+  if (!fs.existsSync(paths.policyFile)) {
+    return structuredClone(DEFAULT_POLICY);
+  }
+  const raw = fs.readFileSync(paths.policyFile, 'utf8');
+  const parsed = (YAML.parse(raw) ?? {}) as Partial<KurokoPolicy>;
+  const parsedBrowser = parsed.browser ?? ({} as Partial<KurokoPolicy['browser']>);
+
+  const blockPatterns = [
+    ...(parsedBrowser.block_url_patterns ?? []),
+    ...(parsedBrowser.block_domains ?? []),
+  ];
+  const oauthPatterns = [
+    ...(parsedBrowser.oauth_url_patterns ?? []),
+    ...(parsedBrowser.oauth_domains ?? []),
+  ];
+
+  return {
+    browser: {
+      allowed_schemes: parsedBrowser.allowed_schemes ?? DEFAULT_POLICY.browser.allowed_schemes,
+      block_private_networks:
+        parsedBrowser.block_private_networks ?? DEFAULT_POLICY.browser.block_private_networks,
+      allow_hosts: parsedBrowser.allow_hosts ?? DEFAULT_POLICY.browser.allow_hosts,
+      block_url_patterns:
+        blockPatterns.length > 0 ? blockPatterns : DEFAULT_POLICY.browser.block_url_patterns,
+      oauth_url_patterns:
+        oauthPatterns.length > 0 ? oauthPatterns : DEFAULT_POLICY.browser.oauth_url_patterns,
+      require_oauth_summary:
+        parsedBrowser.require_oauth_summary ?? DEFAULT_POLICY.browser.require_oauth_summary,
+    },
+    redaction: {
+      ...DEFAULT_POLICY.redaction,
+      ...(parsed.redaction ?? {}),
+    },
+    actions: {
+      ...DEFAULT_POLICY.actions,
+      ...(parsed.actions ?? {}),
+    },
+  };
+}
+
+export function savePolicy(paths: KurokoPaths, policy: KurokoPolicy): void {
+  fs.mkdirSync(path.dirname(paths.policyFile), { recursive: true, mode: 0o700 });
+  const content = `# kuroko static security policy\n${YAML.stringify(policy)}`;
+  fs.writeFileSync(paths.policyFile, content, { encoding: 'utf8', mode: 0o600 });
+}
+
+export function ensureDefaultPolicy(paths: KurokoPaths): boolean {
+  if (fs.existsSync(paths.policyFile)) return false;
+  savePolicy(paths, DEFAULT_POLICY);
+  return true;
+}
+
+function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (lower === 'localhost' || lower.endsWith('.localhost') || lower === '0.0.0.0') {
+    return true;
+  }
+
+  const ipVersion = net.isIP(lower);
+  if (ipVersion === 4) {
+    const parts = lower.split('.').map(Number);
+    const a = parts[0] ?? 0;
+    const b = parts[1] ?? 0;
+    if (a === 127) return true; // loopback
+    if (a === 10) return true; // 10.0.0.0/8
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata
+    if (a === 0) return true;
+    return false;
+  }
+
+  if (ipVersion === 6) {
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA fc00::/7
+    if (lower.startsWith('fe80:')) return true; // link-local
+    if (lower.startsWith('::ffff:')) {
+      const mapped = lower.slice('::ffff:'.length);
+      return isPrivateOrLoopbackHost(mapped);
+    }
+    return false;
+  }
+
+  return false;
+}
+
+function matchesHostPattern(hostname: string, patternHost: string): boolean {
+  const h = hostname.toLowerCase();
+  const p = patternHost.toLowerCase();
+  if (p.startsWith('*.')) {
+    const suffix = p.slice(2);
+    return h === suffix || h.endsWith(`.${suffix}`);
+  }
+  return h === p;
+}
+
+export function matchesUrlPattern(parsedUrl: URL, pattern: string): boolean {
+  const cleaned = pattern.trim().replace(/^https?:\/\//i, '');
+  const slashIdx = cleaned.indexOf('/');
+  const patternHost = slashIdx === -1 ? cleaned : cleaned.slice(0, slashIdx);
+  const patternPath = slashIdx === -1 ? '' : cleaned.slice(slashIdx);
+
+  // Allow host:port patterns in allow_hosts / block_url_patterns
+  const hostWithPort = parsedUrl.port ? `${parsedUrl.hostname}:${parsedUrl.port}` : parsedUrl.hostname;
+  const hostMatches = patternHost.includes(':')
+    ? hostWithPort.toLowerCase() === patternHost.toLowerCase()
+    : matchesHostPattern(parsedUrl.hostname, patternHost);
+
+  if (!hostMatches) return false;
+  if (!patternPath) return true;
+
+  let normalizedPath = parsedUrl.pathname;
+  try {
+    normalizedPath = decodeURIComponent(parsedUrl.pathname);
+  } catch {
+    // keep raw pathname if malformed encoding
+  }
+  normalizedPath = normalizedPath.toLowerCase().replace(/\/+$/, '') || '/';
+  const normPatternPath = patternPath.toLowerCase().replace(/\/+$/, '') || '/';
+
+  return normalizedPath === normPatternPath || normalizedPath.startsWith(`${normPatternPath}/`);
+}
+
+export interface UrlPolicyOptions {
+  ephemeralAllowHosts?: string[];
+  yoloBypassPolicy?: boolean;
+}
+
+export function computePolicyHash(paths: KurokoPaths): string {
+  if (fs.existsSync(paths.policyFile)) {
+    const raw = fs.readFileSync(paths.policyFile);
+    return createHash('sha256').update(raw).digest('hex');
+  }
+  const canonical = `# kuroko static security policy\n${YAML.stringify(DEFAULT_POLICY)}`;
+  return createHash('sha256').update(canonical, 'utf8').digest('hex');
+}
+
+export interface EphemeralAllowEntry {
+  pattern: string;
+  addedAt: string;
+  expiresAt: string;
+}
+
+export class EphemeralAllowStore {
+  private readonly entries = new Map<string, { addedAtMs: number; expiresAtMs: number }>();
+
+  prune(): void {
+    const now = Date.now();
+    for (const [pattern, rec] of this.entries) {
+      if (rec.expiresAtMs <= now) {
+        this.entries.delete(pattern);
+      }
+    }
+  }
+
+  allow(pattern: string, ttlMs: number): EphemeralAllowEntry {
+    const cleaned = pattern.trim().toLowerCase().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    if (!cleaned) {
+      throw new Error('Allow host pattern cannot be empty (e.g. "127.0.0.1:3000" or "staging.example.com").');
+    }
+    const now = Date.now();
+    const safeTtl = Math.max(10_000, Math.min(24 * 60 * 60 * 1000, ttlMs));
+    const expiresAtMs = now + safeTtl;
+    this.entries.set(cleaned, { addedAtMs: now, expiresAtMs });
+    return {
+      pattern: cleaned,
+      addedAt: new Date(now).toISOString(),
+      expiresAt: new Date(expiresAtMs).toISOString(),
+    };
+  }
+
+  remove(pattern: string): boolean {
+    const cleaned = pattern.trim().toLowerCase().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    return this.entries.delete(cleaned);
+  }
+
+  list(): EphemeralAllowEntry[] {
+    this.prune();
+    return Array.from(this.entries.entries()).map(([pattern, rec]) => ({
+      pattern,
+      addedAt: new Date(rec.addedAtMs).toISOString(),
+      expiresAt: new Date(rec.expiresAtMs).toISOString(),
+    }));
+  }
+
+  getActivePatterns(): string[] {
+    this.prune();
+    return Array.from(this.entries.keys());
+  }
+}
+
+export function evaluateUrlPolicy(
+  urlStr: string,
+  policy: KurokoPolicy,
+  options?: UrlPolicyOptions,
+): UrlPolicyDecision {
+  let parsed: URL;
+  try {
+    parsed = new URL(urlStr);
+  } catch {
+    return {
+      allowed: false,
+      isOAuth: false,
+      blockedReason: `Invalid URL syntax: "${urlStr}"`,
+    };
+  }
+
+  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+  const allowedSchemes = policy.browser.allowed_schemes.map((s) => s.toLowerCase());
+  if (!allowedSchemes.includes(scheme)) {
+    return {
+      allowed: false,
+      isOAuth: false,
+      blockedReason: `Disallowed URL scheme "${scheme}:". Allowed schemes: ${allowedSchemes.join(', ')}`,
+    };
+  }
+
+  const ephemeralAllowHosts = options?.ephemeralAllowHosts ?? [];
+  const isEphemerallyAllowed = ephemeralAllowHosts.some((pattern) =>
+    matchesUrlPattern(parsed, pattern),
+  );
+  const isExplicitlyAllowedHost =
+    isEphemerallyAllowed ||
+    policy.browser.allow_hosts.some((pattern) => matchesUrlPattern(parsed, pattern));
+
+  if (options?.yoloBypassPolicy) {
+    return { allowed: true, isOAuth: false };
+  }
+
+  if (
+    policy.browser.block_private_networks &&
+    !isExplicitlyAllowedHost &&
+    isPrivateOrLoopbackHost(parsed.hostname)
+  ) {
+    return {
+      allowed: false,
+      isOAuth: false,
+      blockedReason: `Blocked access to loopback/private network host "${parsed.hostname}" by policy. Ask the user to run "kuroko allow ${parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname} --ttl 15m" or add it to policy.yaml browser.allow_hosts (agents must NOT edit policy.yaml).`,
+    };
+  }
+
+  if (!isEphemerallyAllowed) {
+    for (const pattern of policy.browser.block_url_patterns) {
+      if (matchesUrlPattern(parsed, pattern)) {
+        return {
+          allowed: false,
+          isOAuth: false,
+          blockedReason: `URL matched blocked policy pattern "${pattern}"`,
+          matchedPattern: pattern,
+        };
+      }
+    }
+  }
+
+  let normalizedPath = parsed.pathname.toLowerCase();
+  try {
+    normalizedPath = decodeURIComponent(parsed.pathname).toLowerCase();
+  } catch {
+    // keep raw pathname
+  }
+  const hasStandardOAuthPath =
+    /^\/(?:(?:api|v\d+|login|connect|identity)\/)*oauth2?\/(?:authorize|consent)(?:\/|$)/.test(
+      normalizedPath,
+    ) || /^\/connect\/authorize(?:\/|$)/.test(normalizedPath);
+
+  const isOAuth =
+    hasStandardOAuthPath ||
+    policy.browser.oauth_url_patterns.some((pattern) => matchesUrlPattern(parsed, pattern));
+
+  return { allowed: true, isOAuth };
+}
+
+export interface EnvWriteCheckResult {
+  allowed: boolean;
+  reason?: string;
+  gitIgnored?: boolean;
+}
+
+export function checkEnvWritePolicy(
+  targetFile: string,
+  cwd: string,
+  policy: KurokoPolicy,
+): EnvWriteCheckResult {
+  if (!policy.actions.allow_env_write) {
+    return { allowed: false, reason: 'env-write is disabled by policy.yaml (actions.allow_env_write: false)' };
+  }
+
+  const resolvedTarget = path.resolve(cwd, targetFile);
+  if (!policy.actions.require_gitignore_for_env) {
+    return { allowed: true };
+  }
+
+  // First try git check-ignore if inside a git repository
+  const targetDir = path.dirname(resolvedTarget);
+  const existingDir = fs.existsSync(targetDir) ? targetDir : cwd;
+  try {
+    execFileSync('git', ['rev-parse', '--is-inside-work-tree'], {
+      cwd: existingDir,
+      stdio: 'pipe',
+    });
+    try {
+      execFileSync('git', ['check-ignore', '-q', resolvedTarget], {
+        cwd: existingDir,
+        stdio: 'pipe',
+      });
+      return { allowed: true, gitIgnored: true };
+    } catch {
+      return {
+        allowed: false,
+        gitIgnored: false,
+        reason: `Refusing to write secret to "${targetFile}": file is NOT ignored by .gitignore. Add it to .gitignore first.`,
+      };
+    }
+  } catch {
+    // Not in a git repo; check upward for a .gitignore matching basename as fallback
+    const baseName = path.basename(resolvedTarget);
+    let current = existingDir;
+    while (true) {
+      const giPath = path.join(current, '.gitignore');
+      if (fs.existsSync(giPath)) {
+        const lines = fs
+          .readFileSync(giPath, 'utf8')
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith('#'));
+        if (matchesSimpleGitignore(baseName, lines)) {
+          return { allowed: true, gitIgnored: true };
+        }
+        return {
+          allowed: false,
+          gitIgnored: false,
+          reason: `Refusing to write secret to "${targetFile}": found .gitignore at ${giPath} but "${baseName}" is not ignored.`,
+        };
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+
+    return {
+      allowed: false,
+      gitIgnored: false,
+      reason: `Refusing to write secret to "${targetFile}": no .gitignore found ignoring "${baseName}". Create a .gitignore containing "${baseName}" first.`,
+    };
+  }
+}
+
+function matchesSimpleGitignore(baseName: string, patterns: string[]): boolean {
+  for (const pat of patterns) {
+    const clean = pat.replace(/^\//, '');
+    if (clean === baseName) return true;
+    const regexStr =
+      '^' +
+      clean
+        .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+        .replace(/\*/g, '.*')
+        .replace(/\?/g, '.') +
+      '$';
+    if (new RegExp(regexStr).test(baseName)) return true;
+  }
+  return false;
+}

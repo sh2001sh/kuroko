@@ -1,0 +1,11 @@
+node_modules/
+dist/
+release/
+*.tgz
+*.tsbuildinfo
+.env
+.env.*
+.kuroko/
+coverage/
+*.log
+设计文档.md

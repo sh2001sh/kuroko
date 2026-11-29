@@ -1,0 +1,29 @@
+{
+  "name": "@kuroko/daemon",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./entry": "./dist/entry.js"
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "clean": "node -e \"require('fs').rmSync('dist', { recursive: true, force: true })\"",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test dist/**/*.test.js"
+  },
+  "dependencies": {
+    "@kuroko/connectors": "workspace:*",
+    "@kuroko/core": "workspace:*",
+    "@kuroko/host-bridge": "workspace:*",
+    "@kuroko/vault": "workspace:*"
+  },
+  "devDependencies": {
+    "yaml": "^2.7.0"
+  }
+}

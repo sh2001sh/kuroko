@@ -1,0 +1,34 @@
+name: stripe-api
+version: 0.1.0
+summary: Stripe Billing & Payments API via zero-plaintext Vault Bearer injection
+base_url: https://api.stripe.com
+auth:
+  type: bearer
+  vault_key: STRIPE_API_KEY
+actions:
+  - name: get-balance
+    risk: read
+    method: GET
+    path: /v1/balance
+    summary: Inspect current Stripe account balance
+    params: []
+  - name: list-customers
+    risk: read
+    method: GET
+    path: /v1/customers
+    summary: List recent customers
+    params:
+      - name: limit
+        required: false
+        in: query
+        description: Max items to return (1-100)
+  - name: list-products
+    risk: read
+    method: GET
+    path: /v1/products
+    summary: List active Stripe products
+    params:
+      - name: limit
+        required: false
+        in: query
+        description: Max items to return

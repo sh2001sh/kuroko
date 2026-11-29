@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" fill="none">
+  <defs>
+    <linearGradient id="k-obsidian" x1="20" y1="12" x2="236" y2="244" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#19191D" />
+      <stop offset="55%" stop-color="#0B0B0D" />
+      <stop offset="100%" stop-color="#050506" />
+    </linearGradient>
+    <linearGradient id="k-bevel" x1="128" y1="8" x2="128" y2="248" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.20" />
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.05" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.12" />
+    </linearGradient>
+    <linearGradient id="k-shadow-drape" x1="136" y1="68" x2="198" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#A1A1AA" />
+      <stop offset="100%" stop-color="#52525B" />
+    </linearGradient>
+  </defs>
+
+  <!-- Matte Obsidian Squircle -->
+  <rect x="8" y="8" width="240" height="240" rx="58" fill="url(#k-obsidian)" />
+  <rect x="9.5" y="9.5" width="237" height="237" rx="56.5" stroke="url(#k-bevel)" stroke-width="2" />
+
+  <!-- Original Sculptural Veil Mark: Front Stage Drape & Shadow Backstage Drape -->
+  <path d="M58 70 C58 60.06 66.06 52 76 52 H122 C122 114 98 164 58 202 V70 Z" fill="#FFFFFF" />
+  <path d="M198 186 C198 195.94 189.94 204 180 204 H134 C134 142 158 92 198 54 V186 Z" fill="url(#k-shadow-drape)" />
+</svg>

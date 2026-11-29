@@ -1,0 +1,47 @@
+{
+  "version": 1,
+  "recipes": [
+    {
+      "name": "resend",
+      "file": "resend.md",
+      "category": "email",
+      "url": "https://resend.com/api-keys",
+      "summary": "Create a sending-scoped Resend API key and blind-capture into Vault"
+    },
+    {
+      "name": "cloudflare",
+      "file": "cloudflare.md",
+      "category": "cloud",
+      "url": "https://dash.cloudflare.com/profile/api-tokens",
+      "summary": "Create a scoped Cloudflare API Token (Workers/DNS) with Turnstile handoff"
+    },
+    {
+      "name": "stripe",
+      "file": "stripe.md",
+      "category": "payments",
+      "url": "https://dashboard.stripe.com/test/apikeys",
+      "summary": "Create a restricted Stripe test API key and capture via memory clipboard hook"
+    },
+    {
+      "name": "github",
+      "file": "github.md",
+      "category": "devtools",
+      "url": "https://github.com/settings/personal-access-tokens/new",
+      "summary": "Create a repo-scoped Fine-Grained GitHub PAT (requires explicit policy opt-in)"
+    },
+    {
+      "name": "openai",
+      "file": "openai.md",
+      "category": "ai",
+      "url": "https://platform.openai.com/api-keys",
+      "summary": "Create a project-scoped OpenAI API key and capture blindly into Vault"
+    },
+    {
+      "name": "vercel",
+      "file": "vercel.md",
+      "category": "hosting",
+      "url": "https://vercel.com/account/tokens",
+      "summary": "Create a scoped Vercel access token (supports blind mail-open-link login)"
+    }
+  ]
+}

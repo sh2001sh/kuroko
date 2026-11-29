@@ -1,0 +1,29 @@
+name: linear-api
+version: 0.1.0
+summary: Linear GraphQL API via zero-plaintext Vault API key injection
+base_url: https://api.linear.app
+auth:
+  type: header
+  header_name: Authorization
+  vault_key: LINEAR_API_KEY
+actions:
+  - name: query
+    risk: read
+    method: POST
+    path: /graphql
+    summary: Run a read-only Linear GraphQL query (pass --query "{ viewer { id name } }")
+    params:
+      - name: query
+        required: true
+        in: body
+        description: GraphQL query string
+  - name: mutate
+    risk: act
+    method: POST
+    path: /graphql
+    summary: Execute a state-changing Linear GraphQL mutation
+    params:
+      - name: query
+        required: true
+        in: body
+        description: GraphQL mutation string

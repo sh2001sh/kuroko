@@ -1,0 +1,63 @@
+name: github-api
+version: 0.1.0
+summary: GitHub REST API via zero-plaintext Vault token injection
+base_url: https://api.github.com
+auth:
+  type: bearer
+  vault_key: GITHUB_TOKEN
+headers:
+  Accept: application/vnd.github+json
+  X-GitHub-Api-Version: "2022-11-28"
+actions:
+  - name: whoami
+    risk: read
+    method: GET
+    path: /user
+    summary: Fetch authenticated GitHub user profile
+    params: []
+  - name: list-repos
+    risk: read
+    method: GET
+    path: /user/repos
+    summary: List accessible repositories
+    params:
+      - name: per_page
+        required: false
+        in: query
+        description: Number of repositories per page (default 20)
+  - name: list-issues
+    risk: read
+    method: GET
+    path: /repos/{owner}/{repo}/issues
+    summary: List open issues in a repository
+    params:
+      - name: owner
+        required: true
+        in: path
+        description: Repository owner or org
+      - name: repo
+        required: true
+        in: path
+        description: Repository name
+  - name: create-issue
+    risk: act
+    method: POST
+    path: /repos/{owner}/{repo}/issues
+    summary: Open a new issue in a repository
+    params:
+      - name: owner
+        required: true
+        in: path
+        description: Repository owner or org
+      - name: repo
+        required: true
+        in: path
+        description: Repository name
+      - name: title
+        required: true
+        in: body
+        description: Issue title
+      - name: body
+        required: false
+        in: body
+        description: Markdown issue description

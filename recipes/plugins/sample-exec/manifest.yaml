@@ -1,0 +1,25 @@
+# Example language-agnostic JSON stdin/stdout executable plugin (`kuroko-exec-v1`)
+# Copy this folder to ~/.kuroko/plugins/sample-exec/ to hot-load via `kuroko get catalog`
+type: exec
+name: sample-exec
+version: 0.1.0
+summary: Sample JSON stdin/stdout connector demonstrating Vault secret scoping
+command: ["$NODE", "./plugin.mjs"]
+timeout_ms: 10000
+vault_keys:
+  - SAMPLE_TOKEN
+actions:
+  - name: status
+    risk: read
+    summary: Verify that SAMPLE_TOKEN is reachable without printing its plaintext value
+    params:
+      - name: env
+        required: false
+        description: Optional environment label (e.g. staging, prod)
+  - name: trigger
+    risk: act
+    summary: Simulate a state-changing action gated behind kuroko act api
+    params:
+      - name: target
+        required: true
+        description: Deployment target name

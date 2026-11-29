@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "plugins": [
+    {
+      "id": "resend-api",
+      "filename": "resend-api.yaml",
+      "name": "resend-api",
+      "category": "email",
+      "color": "#111113",
+      "monogram": "Re",
+      "vaultKey": "RESEND_API_KEY",
+      "titleZh": "Resend 邮件 API",
+      "titleEn": "Resend Email API",
+      "summaryZh": "零明文调用 Resend 查发信域名与发送事务邮件，API Key 严格锁定 api.resend.com。",
+      "summaryEn": "Query verified domains and send transactional emails with origin-pinned Vault injection."
+    },
+    {
+      "id": "github-api",
+      "filename": "github-api.yaml",
+      "name": "github-api",
+      "category": "devtools",
+      "color": "#24292F",
+      "monogram": "GH",
+      "vaultKey": "GITHUB_TOKEN",
+      "titleZh": "GitHub REST API",
+      "titleEn": "GitHub REST API",
+      "summaryZh": "安全查询仓库、Issue 与创建新工单，无需把 Personal Access Token 暴露给大模型。",
+      "summaryEn": "Inspect repos, list issues, and create issues without exposing your GitHub PAT."
+    },
+    {
+      "id": "cloudflare-api",
+      "filename": "cloudflare-api.yaml",
+      "name": "cloudflare-api",
+      "category": "cloud",
+      "color": "#F38020",
+      "monogram": "CF",
+      "vaultKey": "CLOUDFLARE_API_TOKEN",
+      "titleZh": "Cloudflare API",
+      "titleEn": "Cloudflare API",
+      "summaryZh": "校验 Token 状态、查询域名 Zone 与 DNS 解析记录，凭据仅发往 api.cloudflare.com。",
+      "summaryEn": "Verify tokens, list zones, and query DNS records with strict origin pinning."
+    },
+    {
+      "id": "stripe-api",
+      "filename": "stripe-api.yaml",
+      "name": "stripe-api",
+      "category": "payments",
+      "color": "#635BFF",
+      "monogram": "St",
+      "vaultKey": "STRIPE_API_KEY",
+      "titleZh": "Stripe 支付 API",
+      "titleEn": "Stripe API",
+      "summaryZh": "只读查询账户余额、客户列表与商品目录，适合开发联调且杜绝密钥泄露。",
+      "summaryEn": "Read-only balance, customers, and product catalog lookups with zero-plaintext auth."
+    },
+    {
+      "id": "openai-api",
+      "filename": "openai-api.yaml",
+      "name": "openai-api",
+      "category": "ai",
+      "color": "#10A37F",
+      "monogram": "OA",
+      "vaultKey": "OPENAI_API_KEY",
+      "titleZh": "OpenAI Platform API",
+      "titleEn": "OpenAI Platform API",
+      "summaryZh": "列出可用模型或发起 Responses API 调用，密钥由本地仓库自动注入并脱敏回显。",
+      "summaryEn": "List available models and invoke Responses API with automatic Vault Bearer injection."
+    },
+    {
+      "id": "vercel-api",
+      "filename": "vercel-api.yaml",
+      "name": "vercel-api",
+      "category": "hosting",
+      "color": "#171717",
+      "monogram": "Vc",
+      "vaultKey": "VERCEL_TOKEN",
+      "titleZh": "Vercel 部署 API",
+      "titleEn": "Vercel API",
+      "summaryZh": "查询项目列表与最新部署状态，让 Agent 快速定位线上构建记录。",
+      "summaryEn": "List Vercel projects and recent deployment statuses directly from your agent."
+    },
+    {
+      "id": "linear-api",
+      "filename": "linear-api.yaml",
+      "name": "linear-api",
+      "category": "productivity",
+      "color": "#5E6AD2",
+      "monogram": "Ln",
+      "vaultKey": "LINEAR_API_KEY",
+      "titleZh": "Linear GraphQL API",
+      "titleEn": "Linear GraphQL API",
+      "summaryZh": "区分只读 query 与写操作 mutate，让 Agent 安全同步研发任务与 Issue。",
+      "summaryEn": "Run scoped GraphQL queries and HITL-gated mutations against your Linear workspace."
+    },
+    {
+      "id": "slack-api",
+      "filename": "slack-api.yaml",
+      "name": "slack-api",
+      "category": "messaging",
+      "color": "#4A154B",
+      "monogram": "Sl",
+      "vaultKey": "SLACK_BOT_TOKEN",
+      "titleZh": "Slack Web API",
+      "titleEn": "Slack Web API",
+      "summaryZh": "验证 Bot 身份、枚举频道并发送通知消息，Bot Token 永不进入聊天上下文。",
+      "summaryEn": "Verify bot auth, list channels, and post messages with zero-plaintext token injection."
+    }
+  ]
+}

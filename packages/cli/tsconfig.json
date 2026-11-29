@@ -1,0 +1,16 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "composite": true
+  },
+  "references": [
+    { "path": "../core" },
+    { "path": "../vault" },
+    { "path": "../host-bridge" },
+    { "path": "../connectors" },
+    { "path": "../daemon" }
+  ],
+  "include": ["src/**/*.ts"]
+}
