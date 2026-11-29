@@ -193,3 +193,7 @@ pnpm kuroko init && pnpm kuroko ui
 ## 开源协议
 
 MIT © 2026 [kuroko contributors](./LICENSE)
+
+## Community & Links / 友情链接
+
+- [LINUX DO](https://linux.do) - 新的理想型社区 (Where possible begins)
