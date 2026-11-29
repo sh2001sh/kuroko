@@ -28,14 +28,18 @@
 ## 产品宣传片
 
 <p align="center">
-  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo.mp4">
-    <img src="./assets/demo.webp" alt="kuroko 产品发布宣传片预览 — 无侧边栏数字仓库、光学气闸与零明文 Agent 工作流" width="840" />
+  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo-zh.mp4">
+    <img src="./assets/demo-zh.webp" alt="kuroko 中文产品发布宣传片预览 — 无侧边栏数字仓库、光学气闸与零明文 Agent 工作流" width="840" />
   </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo.mp4">
-    <strong>▶ 观看 / 下载 1080p 高清带配乐完整宣传片 (kuroko-promo.mp4)</strong>
+  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo-zh.mp4">
+    <strong>▶ 观看 / 下载 1080p 高清带配乐完整宣传片 — 中文版 (kuroko-promo-zh.mp4)</strong>
+  </a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo-en.mp4">
+    English 1080p (kuroko-promo-en.mp4)
   </a>
 </p>
 

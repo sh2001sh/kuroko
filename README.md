@@ -28,14 +28,18 @@
 ## Product Launch Film
 
 <p align="center">
-  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo.mp4">
+  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo-en.mp4">
     <img src="./assets/demo.webp" alt="kuroko Launch Film Preview — Zero-Sidebar Digital Warehouse, Optical Airlock & Zero-Plaintext Agent Workflow" width="840" />
   </a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo.mp4">
-    <strong>▶ Watch / Download Full 1080p HD Launch Film with Audio (kuroko-promo.mp4)</strong>
+  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo-en.mp4">
+    <strong>▶ Watch / Download 1080p HD Launch Film — English (kuroko-promo-en.mp4)</strong>
+  </a>
+  &nbsp;·&nbsp;
+  <a href="https://github.com/sh2001sh/kuroko/releases/download/v0.1.0/kuroko-promo-zh.mp4">
+    中文版 1080p (kuroko-promo-zh.mp4)
   </a>
 </p>
 
