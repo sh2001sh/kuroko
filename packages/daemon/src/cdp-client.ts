@@ -18,7 +18,7 @@ export class CdpClient {
   private ws: WebSocket | null = null;
   private pipeWrite: Writable | null = null;
   private pipeRead: Readable | null = null;
-  private pipeBuffer = '';
+  private pipeBuffer: Buffer = Buffer.alloc(0);
   private nextId = 1;
   private readonly pending = new Map<
     number,
@@ -99,16 +99,17 @@ export class CdpClient {
     this.closed = false;
     this.pipeWrite = pipeWrite;
     this.pipeRead = pipeRead;
-    this.pipeBuffer = '';
+    this.pipeBuffer = Buffer.alloc(0);
 
     pipeRead.on('data', (chunk: Buffer | string) => {
-      this.pipeBuffer += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+      this.pipeBuffer = this.pipeBuffer.length === 0 ? buf : Buffer.concat([this.pipeBuffer, buf]);
       let nulIdx: number;
-      while ((nulIdx = this.pipeBuffer.indexOf('\0')) !== -1) {
-        const frame = this.pipeBuffer.slice(0, nulIdx);
-        this.pipeBuffer = this.pipeBuffer.slice(nulIdx + 1);
-        if (frame.length > 0) {
-          this.handleRawMessage(frame);
+      while ((nulIdx = this.pipeBuffer.indexOf(0)) !== -1) {
+        const frameBuf = this.pipeBuffer.subarray(0, nulIdx);
+        this.pipeBuffer = this.pipeBuffer.subarray(nulIdx + 1);
+        if (frameBuf.length > 0) {
+          this.handleRawMessage(frameBuf.toString('utf8'));
         }
       }
     });
@@ -230,6 +231,10 @@ export class CdpClient {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  isConnected(): boolean {
+    return !this.closed && Boolean(this.ws || (this.pipeWrite && this.pipeRead));
   }
 
   close(): void {

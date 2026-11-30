@@ -124,7 +124,27 @@ export class DeclarativeYamlProxyConnector implements Connector {
       } else if (loc === 'query') {
         queryParams.set(p.name, String(val));
       } else if (loc === 'header') {
-        extraHeaders[p.name] = String(val);
+        const headerVal = String(val);
+        const lowerHeaderName = p.name.trim().toLowerCase();
+        if (
+          lowerHeaderName === 'authorization' ||
+          lowerHeaderName === 'proxy-authorization' ||
+          lowerHeaderName === 'host' ||
+          lowerHeaderName === 'cookie' ||
+          lowerHeaderName === 'content-length'
+        ) {
+          return {
+            ok: false,
+            error: `Header parameter "${p.name}" is forbidden to prevent auth/host override`,
+          };
+        }
+        if (/[\r\n\0]/.test(headerVal)) {
+          return {
+            ok: false,
+            error: `Invalid header parameter "${p.name}": control characters CR/LF/NUL are disallowed`,
+          };
+        }
+        extraHeaders[p.name] = headerVal;
       } else {
         bodyObj[p.name] = val;
       }
@@ -186,6 +206,7 @@ export class DeclarativeYamlProxyConnector implements Connector {
       headers: extraHeaders,
       body: hasBody ? JSON.stringify(bodyObj) : undefined,
       redirect: 'manual',
+      signal: AbortSignal.timeout(30_000),
     });
 
     if (res.status >= 300 && res.status < 400) {

@@ -145,8 +145,25 @@ export function ensureDefaultPolicy(paths: KurokoPaths): boolean {
   return true;
 }
 
+function parseMappedIpv4Hex(hexRest: string): string | null {
+  // WHATWG URL normalizes ::ffff:127.0.0.1 -> ::ffff:7f00:1 (1 or 2 16-bit hex groups)
+  const groups = hexRest.split(':');
+  if (groups.length !== 2) return null;
+  const hi = Number.parseInt(groups[0]!, 16);
+  const lo = Number.parseInt(groups[1]!, 16);
+  if (
+    Number.isNaN(hi) ||
+    Number.isNaN(lo) ||
+    !/^[0-9a-f]{1,4}$/i.test(groups[0]!) ||
+    !/^[0-9a-f]{1,4}$/i.test(groups[1]!)
+  ) {
+    return null;
+  }
+  return `${(hi >>> 8) & 0xff}.${hi & 0xff}.${(lo >>> 8) & 0xff}.${lo & 0xff}`;
+}
+
 function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const lower = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (lower === 'localhost' || lower.endsWith('.localhost') || lower === '0.0.0.0') {
     return true;
   }
@@ -156,22 +173,31 @@ function isPrivateOrLoopbackHost(hostname: string): boolean {
     const parts = lower.split('.').map(Number);
     const a = parts[0] ?? 0;
     const b = parts[1] ?? 0;
-    if (a === 127) return true; // loopback
-    if (a === 10) return true; // 10.0.0.0/8
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16
-    if (a === 169 && b === 254) return true; // link-local / cloud metadata
-    if (a === 0) return true;
+    if (a === 127) return true; // loopback 127.0.0.0/8
+    if (a === 10) return true; // RFC1918 10.0.0.0/8
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale 100.64.0.0/10
+    if (a === 172 && b >= 16 && b <= 31) return true; // RFC1918 172.16.0.0/12
+    if (a === 192 && b === 168) return true; // RFC1918 192.168.0.0/16
+    if (a === 169 && b === 254) return true; // link-local / cloud metadata 169.254.0.0/16
+    if (a === 0) return true; // 0.0.0.0/8
     return false;
   }
 
   if (ipVersion === 6) {
     if (lower === '::1' || lower === '::') return true;
-    if (lower.startsWith('fc') || lower.startsWith('fd')) return true; // ULA fc00::/7
-    if (lower.startsWith('fe80:')) return true; // link-local
+    if (/^f[cd][0-9a-f]{2}:/.test(lower)) return true; // ULA fc00::/7
+    if (/^fe[89ab][0-9a-f]:/.test(lower)) return true; // link-local fe80::/10
     if (lower.startsWith('::ffff:')) {
       const mapped = lower.slice('::ffff:'.length);
-      return isPrivateOrLoopbackHost(mapped);
+      if (net.isIP(mapped) === 4) {
+        return isPrivateOrLoopbackHost(mapped);
+      }
+      const decodedIpv4 = parseMappedIpv4Hex(mapped);
+      if (decodedIpv4) {
+        return isPrivateOrLoopbackHost(decodedIpv4);
+      }
+      // Fail-closed on unrecognized IPv4-mapped IPv6 forms
+      return true;
     }
     return false;
   }
@@ -494,8 +520,8 @@ export function evaluateSecretDomainBinding(
     return { allowed: false, reason: `Invalid bound site "${boundSite}".` };
   }
 
-  const pageHostWithPort = parsed.port ? `${parsed.hostname.toLowerCase()}:${parsed.port}` : parsed.hostname.toLowerCase();
-  const pageHostname = parsed.hostname.toLowerCase();
+  const pageHostname = parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  const pageHostWithPort = parsed.port ? `${pageHostname}:${parsed.port}` : pageHostname;
 
   // If bound site specifies an explicit port (e.g. 127.0.0.1:4321), require exact host:port equality.
   if (normalizedBound.includes(':')) {

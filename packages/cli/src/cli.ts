@@ -88,15 +88,19 @@ async function resolveControlPlaneAdminToken(
   paths: KurokoPaths,
   actionLabel: string,
   autoYesFlag: boolean,
+  options: { allowPipedStdinHuman?: boolean } = {},
 ): Promise<{ authorized: boolean; adminToken?: string }> {
   const envToken = (process.env.KUROKO_ADMIN_TOKEN ?? '').trim();
   if (envToken.length >= 16) {
     return { authorized: true, adminToken: envToken };
   }
-  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+  const isHumanTty = options.allowPipedStdinHuman
+    ? Boolean(process.stdout.isTTY)
+    : Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (!isHumanTty) {
     return { authorized: false };
   }
-  if (!autoYesFlag) {
+  if (!autoYesFlag && process.stdin.isTTY) {
     const ok = await confirmInteractiveHuman(actionLabel);
     if (!ok) {
       throw new Error(`Aborted control-plane operation "${actionLabel}".`);
@@ -210,9 +214,9 @@ function getCliVersion(): string {
   try {
     const pkgPath = new URL('../package.json', import.meta.url);
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version ?? '0.2.0';
+    return pkg.version ?? '0.2.1';
   } catch {
-    return '0.2.0';
+    return '0.2.1';
   }
 }
 
@@ -571,7 +575,15 @@ export async function runCli(argv: string[]): Promise<number> {
           printOutput(jsonMode, { stopped: false }, 'kuroko-daemon is not running.');
           return 0;
         }
-        const res = await callDaemon(paths, 'daemon.stop', {}, { autoStart: false });
+        const auth = await resolveControlPlaneAdminToken(paths, 'daemon stop', true);
+        const res = await callDaemon(
+          paths,
+          'daemon.stop',
+          {},
+          { autoStart: false, adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
         printOutput(jsonMode, res, 'Stopped kuroko-daemon.');
         return 0;
       }
@@ -608,10 +620,12 @@ export async function runCli(argv: string[]): Promise<number> {
 
     if (cmd === 'ui') {
       const ttl = getStringFlag(flags, 'ttl') ?? '30m';
+      const auth = await resolveControlPlaneAdminToken(paths, 'ui', true);
       const res = await callDaemon<{ url: string; port: number; expiresAt: string }>(
         paths,
         'ui.start',
         { ttl, cwd },
+        { adminToken: auth.adminToken },
       );
       assertIpcOk(res, jsonMode);
       if (!res.ok) return 1;
@@ -627,7 +641,13 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'ui-stop') {
-      const res = await callDaemon<{ stopped: boolean }>(paths, 'ui.stop', { cwd }, { autoStart: false });
+      const auth = await resolveControlPlaneAdminToken(paths, 'ui-stop', true);
+      const res = await callDaemon<{ stopped: boolean }>(
+        paths,
+        'ui.stop',
+        { cwd },
+        { autoStart: false, adminToken: auth.adminToken },
+      );
       assertIpcOk(res, jsonMode);
       if (!res.ok) return 1;
       printOutput(
@@ -661,11 +681,17 @@ export async function runCli(argv: string[]): Promise<number> {
         const name = positional[2];
         if (!name) throw new Error('Usage: kuroko ctx mount <name> [--ttl 15m]');
         const ttl = getStringFlag(flags, 'ttl');
-        const res = await callDaemon<{ name: string; expiresAt?: string }>(paths, 'ctx.mount', {
-          name,
-          ttl,
-          cwd,
-        });
+        const auth = await resolveControlPlaneAdminToken(paths, `ctx mount ${name}`, getBoolFlag(flags, 'yes'));
+        const res = await callDaemon<{ name: string; expiresAt?: string }>(
+          paths,
+          'ctx.mount',
+          {
+            name,
+            ttl,
+            cwd,
+          },
+          { adminToken: auth.adminToken },
+        );
         assertIpcOk(res, jsonMode);
         if (!res.ok) return 1;
         printOutput(
@@ -764,7 +790,39 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'set') {
         const key = positional[2];
         if (!key) throw new Error('Usage: echo "$SECRET" | kuroko vault set <KEY> [--site <d>] [--field <f>]');
+        const auth = await resolveControlPlaneAdminToken(paths, `vault set ${key}`, true, {
+          allowPipedStdinHuman: true,
+        });
+        if (!auth.authorized) {
+          const denied: IpcResponse = {
+            id: 'local',
+            ok: false,
+            status: 'ADMIN_AUTH_REQUIRED',
+            error:
+              'Control-plane operation "vault.set" requires human admin authorization. Use "kuroko ui" or an interactive human terminal (or set KUROKO_ADMIN_TOKEN).',
+          };
+          assertIpcOk(denied, jsonMode);
+          return 1;
+        }
         const secretValue = await readStdinTrimmed();
+        if (await isDaemonRunning(paths)) {
+          const res = await callDaemon<{ key: string; mask: string }>(
+            paths,
+            'vault.set',
+            {
+              key,
+              value: secretValue,
+              site: getStringFlag(flags, 'site'),
+              field: getStringFlag(flags, 'field'),
+              cwd,
+            },
+            { autoStart: false, adminToken: auth.adminToken },
+          );
+          assertIpcOk(res, jsonMode);
+          if (!res.ok) return 1;
+          printOutput(jsonMode, res.data, `OK: stored vault://${res.data?.key} (${res.data?.mask})`);
+          return 0;
+        }
         const config = loadConfig(paths);
         const vault = createVaultProvider(paths, config);
         const meta = await vault.setSecret(key, secretValue, {
@@ -792,7 +850,42 @@ export async function runCli(argv: string[]): Promise<number> {
             'Usage: echo "<BASE32_OR_OTPAUTH_URI>" | kuroko vault totp-set --site <domain> [--key <KEY>]',
           );
         }
+        const auth = await resolveControlPlaneAdminToken(paths, `vault totp-set ${key}`, true, {
+          allowPipedStdinHuman: true,
+        });
+        if (!auth.authorized) {
+          const denied: IpcResponse = {
+            id: 'local',
+            ok: false,
+            status: 'ADMIN_AUTH_REQUIRED',
+            error:
+              'Control-plane operation "vault.totpSet" requires human admin authorization. Use "kuroko ui" or an interactive human terminal (or set KUROKO_ADMIN_TOKEN).',
+          };
+          assertIpcOk(denied, jsonMode);
+          return 1;
+        }
         const rawSeed = await readStdinTrimmed();
+        if (await isDaemonRunning(paths)) {
+          const res = await callDaemon<{ key: string; mask: string; digits: number; period: number }>(
+            paths,
+            'vault.totpSet',
+            {
+              key,
+              site,
+              secretOrUri: rawSeed,
+              cwd,
+            },
+            { autoStart: false, adminToken: auth.adminToken },
+          );
+          assertIpcOk(res, jsonMode);
+          if (!res.ok) return 1;
+          printOutput(
+            jsonMode,
+            res.data,
+            `OK: stored TOTP seed in vault://${res.data?.key} (${res.data?.mask}, ${res.data?.digits} digits / ${res.data?.period}s)`,
+          );
+          return 0;
+        }
         const spec = parseTotpInput(rawSeed);
         const config = loadConfig(paths);
         const vault = createVaultProvider(paths, config);
@@ -1230,7 +1323,13 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'mark-logged-in') {
         const acctId = positional[2];
         if (!acctId) throw new Error('Usage: kuroko account mark-logged-in <id>');
-        const res = await callDaemon(paths, 'account.markLoggedIn', { id: acctId, cwd });
+        const auth = await resolveControlPlaneAdminToken(paths, `account mark-logged-in ${acctId}`, true);
+        const res = await callDaemon(
+          paths,
+          'account.markLoggedIn',
+          { id: acctId, cwd },
+          { adminToken: auth.adminToken },
+        );
         assertIpcOk(res, jsonMode);
         if (!res.ok) return 1;
         printOutput(jsonMode, res.data, `OK: marked login session verified for account "${acctId}".`);

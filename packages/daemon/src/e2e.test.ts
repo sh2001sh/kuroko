@@ -936,8 +936,17 @@ actions:
       assert.equal(actApiWrite.code, 0, actApiWrite.stderr);
       assert.ok(actApiWrite.stdout.includes('"acted":true'));
 
-      // 19. Ephemeral Local Glass-Box Web Dashboard (`kuroko ui`): auth guard, analytics, zero-plaintext vault API, config/context mutations, & clean ui-stop!
-      const uiStart = await runKuroko(['ui', '--no-open', '--json'], env, workDir);
+      // 19. Ephemeral Local Glass-Box Web Dashboard (`kuroko ui`): control-plane auth, analytics, zero-plaintext vault API, config/context mutations, & clean ui-stop!
+      // Unprivileged Agent subprocess MUST NOT obtain UI token or mount sensitive contexts!
+      const unauthUiStart = await runKuroko(['ui', '--no-open', '--json'], env, workDir);
+      assert.notEqual(unauthUiStart.code, 0);
+      assert.ok(unauthUiStart.stdout.includes('ADMIN_AUTH_REQUIRED') || unauthUiStart.stderr.includes('ADMIN_AUTH_REQUIRED'));
+
+      const unauthCtxMount = await runKuroko(['ctx', 'mount', 'chrome-history'], env, workDir);
+      assert.notEqual(unauthCtxMount.code, 0);
+      assert.ok(unauthCtxMount.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthCtxMount.stderr);
+
+      const uiStart = await runKuroko(['ui', '--no-open', '--json'], adminEnv, workDir);
       assert.equal(uiStart.code, 0, uiStart.stderr);
       const uiJson = JSON.parse(uiStart.stdout) as { ok: boolean; data: { url: string; port: number } };
       assert.equal(uiJson.ok, true);
@@ -1107,8 +1116,11 @@ actions:
       assert.ok(!sseCaptured.includes(uiSecretVal), 'SSE leaked plaintext secret!');
       assert.ok(!sseCaptured.includes('JBSWY3DPEHPK3PXP'), 'SSE leaked TOTP seed!');
 
-      // Clean stop
-      const uiStop = await runKuroko(['ui-stop'], env, workDir);
+      // Clean stop (control-plane protected)
+      const unauthUiStop = await runKuroko(['ui-stop'], env, workDir);
+      assert.notEqual(unauthUiStop.code, 0);
+      assert.ok(unauthUiStop.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthUiStop.stderr);
+      const uiStop = await runKuroko(['ui-stop'], adminEnv, workDir);
       assert.equal(uiStop.code, 0, uiStop.stderr);
 
       // 21. Shadow DOM + same-origin iframe penetration (snapshot + type + click inside @f1:e*)

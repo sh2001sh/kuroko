@@ -91,9 +91,14 @@ export class KurokoDaemonServer {
       method === 'account.save' ||
       method === 'account.setPermission' ||
       method === 'account.remove' ||
+      method === 'account.markLoggedIn' ||
       method === 'vault.set' ||
       method === 'vault.totpSet' ||
-      method === 'vault.delete'
+      method === 'vault.delete' ||
+      method === 'ctx.mount' ||
+      method === 'ui.start' ||
+      method === 'ui.stop' ||
+      method === 'daemon.stop'
     );
   }
 
@@ -316,25 +321,59 @@ export class KurokoDaemonServer {
         };
       }
 
-      // Per-account permission guard for browser profile mutations
-      if (method.startsWith('act.browser') || method === 'act.vaultCapture' || method === 'act.vaultCaptureDownload') {
+      // Per-account permission guard for browser profile reads (paused blocks all reads) & mutations
+      const isBrowserRead =
+        method === 'browser.open' ||
+        method === 'browser.snapshot' ||
+        method === 'browser.screenshot' ||
+        method === 'browser.tabs' ||
+        method === 'browser.network' ||
+        method === 'browser.downloads' ||
+        method === 'browser.switchTab' ||
+        method === 'browser.waitHuman';
+      const isBrowserMutation =
+        method.startsWith('act.browser') ||
+        method === 'act.vaultCapture' ||
+        method === 'act.vaultCaptureDownload' ||
+        method === 'act.mailOpenLink';
+
+      if (isBrowserRead || isBrowserMutation) {
         const linkedAcct = this.accounts.findByProfile(profile);
-        if (linkedAcct && linkedAcct.permission !== 'autonomous') {
-          this.audit.log({
-            action: method,
-            risk: 'write',
-            status: 'blocked',
-            cwd,
-            profile,
-            target: linkedAcct.id,
-            detail: `Account "${linkedAcct.id}" permission=${linkedAcct.permission}`,
-          });
-          return {
-            id,
-            ok: false,
-            status: 'BLOCKED_BY_POLICY',
-            error: `Account "${linkedAcct.label}" (${linkedAcct.id}) is currently set to "${linkedAcct.permission}". Mutating browser actions require "autonomous" permission.`,
-          };
+        if (linkedAcct) {
+          if (linkedAcct.permission === 'paused') {
+            this.audit.log({
+              action: method,
+              risk: isBrowserMutation ? 'write' : 'read',
+              status: 'blocked',
+              cwd,
+              profile,
+              target: linkedAcct.id,
+              detail: `Account "${linkedAcct.id}" permission=paused`,
+            });
+            return {
+              id,
+              ok: false,
+              status: 'BLOCKED_BY_POLICY',
+              error: `Account "${linkedAcct.label}" (${linkedAcct.id}) is paused by the user. Browser operations on profile "${profile}" are blocked.`,
+            };
+          }
+          if (isBrowserMutation && linkedAcct.permission !== 'autonomous') {
+            this.audit.log({
+              action: method,
+              risk: 'write',
+              status: 'blocked',
+              cwd,
+              profile,
+              target: linkedAcct.id,
+              detail: `Account "${linkedAcct.id}" permission=${linkedAcct.permission}`,
+            });
+            return {
+              id,
+              ok: false,
+              status: 'BLOCKED_BY_POLICY',
+              error: `Account "${linkedAcct.label}" (${linkedAcct.id}) is currently set to "${linkedAcct.permission}". Mutating browser actions require "autonomous" permission.`,
+            };
+          }
         }
       }
     }
