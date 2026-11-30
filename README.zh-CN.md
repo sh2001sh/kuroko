@@ -157,19 +157,6 @@ pnpm kuroko init && pnpm kuroko ui
 
 ---
 
-## 安全模型与防护边界（`v0.2.0`）
-
-`kuroko` 在守护进程与 CLI 中强制执行四层核心安全边界：
-
-- **盲填强域名绑定（`browser-fill-secret` / `browser-fill-totp`）** — 注入密码或 2FA 前，守护进程实时校验目标 frame 的真实 URL（`Page.getFrameTree`），阻断快照后的跨源漂移（TOCTOU），拒绝未绑定 `site`、跨域名或仿冒后缀（如 `evil-github.com`）的盲填请求，默认仅允许 HTTPS（除非在白名单中显式放行）。
-- **控制面与数据面 IPC 分离** — 修改安全边界的特权操作（`mode yolo`、`resume`、`policy unlock`、`allow`、`account add/set-perm/remove`、`vault delete`）必须携带 256 位常量时间校验的 `adminToken`（仅存于守护进程内存与系统钥匙串，绝不落盘）。无 TTY 的 Agent 子进程调用会被直接拦截（`ADMIN_AUTH_REQUIRED`），仅已认证的 `kuroko ui` 与交互式人工终端可执行。
-- **零端口私有 CDP 通道（`--remote-debugging-pipe`）** — 隔离 Chromium 默认通过父子进程匿名管道（fd 3/4）通信，本机不监听任何 CDP TCP 调试端口，也不在 Profile 目录写入 `DevToolsActivePort` 文件，杜绝本机其他进程直连窃取 Cookie。
-- **受控本地注入（`kuroko run` / `act env-write`）** — 严格遵守全局熔断开关（`pause`）、策略防篡改锁（`POLICY_TAMPERED`）与按账号权限策略，支持命令黑/白名单（`run_denied_commands` / `run_allowed_commands`），并对子进程输出中的原文、`base64`（含 `\n`/`\r\n`）、`base64url`、`hex` 与反转变形执行流式脱敏。
-
-> **坦诚的威胁模型说明**：`kuroko` 的核心目标是防止账号凭据、Cookie 与 API Key 泄漏进大模型上下文、日志、提示词注入钓鱼表单或被失控 Agent 自行提权。但如果一个不受信任的 Agent 在**同一操作系统用户**下拥有无沙箱的任意 Shell 执行权限，操作系统层的同用户边界依然存在。生产或高价值账号场景请优先使用 **`os-keychain`** / **`1password-cli`** / **`bitwarden-cli`**（避免 `file-key`），并将不可信 Agent 放入容器或独立系统用户中隔离运行。
-
----
-
 ## 常用原生命令速查
 
 | 命令 | 说明 |
