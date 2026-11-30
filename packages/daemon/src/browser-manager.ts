@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   EphemeralAllowStore,
+  evaluateSecretDomainBinding,
   evaluateUrlPolicy,
   parseDurationMs,
   redactUrl,
@@ -82,6 +83,14 @@ const BLOCKED_UPLOAD_FILENAMES = new Set([
   'policy.yaml',
   'config.yaml',
 ]);
+
+export class PolicyBlockedError extends Error {
+  readonly status = 'BLOCKED_BY_POLICY' as const;
+  constructor(message: string) {
+    super(message);
+    this.name = 'PolicyBlockedError';
+  }
+}
 
 export class BrowserManager {
   private readonly sessions = new Map<string, ProfileSession>();
@@ -223,7 +232,11 @@ export class BrowserManager {
     fs.mkdirSync(downloadsDir, { recursive: true, mode: 0o700 });
 
     const cdp = new CdpClient();
-    await cdp.connect(launched.wsUrl);
+    if (launched.transport === 'pipe' && launched.pipeWrite && launched.pipeRead) {
+      await cdp.connectPipe(launched.pipeWrite, launched.pipeRead);
+    } else {
+      await cdp.connect(launched.wsUrl);
+    }
     const clipboardHook = createClipboardHook();
 
     await cdp
@@ -934,9 +947,94 @@ export class BrowserManager {
     });
   }
 
+  private async getLiveFrameUrlLocked(session: ProfileSession, entry: SnapshotRefEntry): Promise<string> {
+    const targetSessionId = entry.sessionId || session.activeSessionId;
+    interface FrameTreeNode {
+      frame?: { id?: string; url?: string };
+      childFrames?: FrameTreeNode[];
+    }
+    const findFrameUrl = (node: FrameTreeNode | undefined, frameId?: string): string | undefined => {
+      if (!node) return undefined;
+      if (frameId && node.frame?.id === frameId && node.frame?.url) {
+        return node.frame.url;
+      }
+      if (node.childFrames) {
+        for (const child of node.childFrames) {
+          const hit = findFrameUrl(child, frameId);
+          if (hit) return hit;
+        }
+      }
+      return undefined;
+    };
+    try {
+      const ft = await session.cdp.send<{ frameTree?: FrameTreeNode }>(
+        'Page.getFrameTree',
+        {},
+        targetSessionId,
+        4_000,
+      );
+      if (entry.frameId) {
+        const matched = findFrameUrl(ft.frameTree, entry.frameId);
+        if (matched) return matched;
+      }
+      if (ft.frameTree?.frame?.url) {
+        return ft.frameTree.frame.url;
+      }
+    } catch {
+      // fall through to lastSnapshot.rawUrl
+    }
+    return session.lastSnapshot!.rawUrl;
+  }
+
+  private assertDomainBoundFillLocked(
+    liveUrl: string,
+    snapshotUrl: string,
+    boundSite: string | undefined,
+    explicitSiteOpt: string | undefined,
+    vaultKey: string,
+  ): void {
+    const allowHttpHosts = [
+      ...(this.policy.browser.allow_hosts ?? []),
+      ...this.allowStore.getActivePatterns(),
+    ];
+
+    // 1. Prevent TOCTOU navigation drift between snapshot and fill
+    try {
+      const liveParsed = new URL(liveUrl);
+      const snapParsed = new URL(snapshotUrl);
+      if (liveParsed.origin !== snapParsed.origin) {
+        throw new PolicyBlockedError(
+          `Blocked blind-fill for "${vaultKey}": active page origin changed from "${snapParsed.origin}" to "${liveParsed.origin}" after snapshot.`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof PolicyBlockedError) throw err;
+      throw new PolicyBlockedError(`Blocked blind-fill for "${vaultKey}": invalid page URL.`);
+    }
+
+    // 2. If caller passed --site, verify it matches the live page origin too
+    if (explicitSiteOpt) {
+      const argCheck = evaluateSecretDomainBinding(liveUrl, explicitSiteOpt, { allowHttpHosts });
+      if (!argCheck.allowed) {
+        throw new PolicyBlockedError(
+          `Blocked blind-fill for "${vaultKey}": ${argCheck.reason ?? 'requested --site does not match active page.'}`,
+        );
+      }
+    }
+
+    // 3. Enforce strict binding against Vault secret's authoritative bound site
+    const bindCheck = evaluateSecretDomainBinding(liveUrl, boundSite, { allowHttpHosts });
+    if (!bindCheck.allowed) {
+      throw new PolicyBlockedError(
+        `Blocked blind-fill for "${vaultKey}": ${bindCheck.reason ?? 'domain binding check failed.'}`,
+      );
+    }
+  }
+
   /**
    * Blind Fill: retrieves or generates secret in Vault and injects directly into DOM via CDP.
    * Never exposes secret value to stdout/IPC/model context.
+   * Strictly enforces origin/domain binding between Vault secret's site metadata and the live page.
    */
   async fillSecret(
     profileName: string,
@@ -952,13 +1050,18 @@ export class BrowserManager {
   ): Promise<{ vaultKey: string; created: boolean; mask: string }> {
     return this.enqueue(profileName, async (session) => {
       const entry = this.resolveRefEntry(session, ref, opts);
+      const liveUrl = await this.getLiveFrameUrlLocked(session, entry);
+      const liveParsed = new URL(liveUrl);
+      const defaultPageSite = liveParsed.port ? liveParsed.host : liveParsed.hostname;
       const vaultKey =
         opts.key ??
         siteCredentialKey(
-          opts.site || new URL(session.lastSnapshot!.rawUrl).hostname,
+          opts.site || defaultPageSite,
           opts.field || 'password',
         );
 
+      const metaList = await this.vault.listMeta();
+      const existingMeta = metaList.find((m) => m.key === vaultKey);
       let secret = await this.vault.getSecretInternal(vaultKey);
       let created = false;
       if (!secret) {
@@ -967,12 +1070,22 @@ export class BrowserManager {
             `Secret "${vaultKey}" not found in vault. Pass --create-if-missing to generate a strong password automatically.`,
           );
         }
+        const bindSite = opts.site || defaultPageSite;
+        this.assertDomainBoundFillLocked(liveUrl, session.lastSnapshot!.rawUrl, bindSite, opts.site, vaultKey);
         await this.vault.generateAndStoreSecret(vaultKey, {
-          site: opts.site,
+          site: bindSite,
           field: opts.field ?? 'password',
         });
         secret = await this.vault.getSecretInternal(vaultKey);
         created = true;
+      } else {
+        this.assertDomainBoundFillLocked(
+          liveUrl,
+          session.lastSnapshot!.rawUrl,
+          existingMeta?.site,
+          opts.site,
+          vaultKey,
+        );
       }
 
       if (!secret) {
@@ -991,6 +1104,7 @@ export class BrowserManager {
   /**
    * Blind TOTP 2FA Fill: reads encrypted Base32/otpauth:// seed from Vault, computes
    * RFC 6238 code in memory, and injects directly into DOM via CDP without returning plaintext.
+   * Strictly enforces origin/domain binding between Vault TOTP's site metadata and the live page.
    */
   async fillTotp(
     profileName: string,
@@ -1004,18 +1118,30 @@ export class BrowserManager {
   ): Promise<{ vaultKey: string; digits: number; remainingSeconds: number }> {
     return this.enqueue(profileName, async (session) => {
       const entry = this.resolveRefEntry(session, ref, opts);
+      const liveUrl = await this.getLiveFrameUrlLocked(session, entry);
+      const liveParsed = new URL(liveUrl);
+      const defaultPageSite = liveParsed.port ? liveParsed.host : liveParsed.hostname;
       const vaultKey =
         opts.key ??
         siteCredentialKey(
-          opts.site || new URL(session.lastSnapshot!.rawUrl).hostname,
+          opts.site || defaultPageSite,
           'totp',
         );
+      const metaList = await this.vault.listMeta();
+      const existingMeta = metaList.find((m) => m.key === vaultKey);
       const rawSeed = await this.vault.getSecretInternal(vaultKey);
       if (!rawSeed) {
         throw new Error(
           `TOTP seed "${vaultKey}" not found in vault. Add it via "echo <BASE32_OR_OTPAUTH_URI> | kuroko vault totp-set --site <domain>" or kuroko ui.`,
         );
       }
+      this.assertDomainBoundFillLocked(
+        liveUrl,
+        session.lastSnapshot!.rawUrl,
+        existingMeta?.site,
+        opts.site,
+        vaultKey,
+      );
       const { code, digits, remainingSeconds } = generateTotpCode(rawSeed);
       await this.setElementValueLocked(session, entry, code, true);
       return { vaultKey, digits, remainingSeconds };
@@ -1621,6 +1747,13 @@ export class BrowserManager {
     }
     await closedWait;
     session.cdp.close();
+    if (session.launched.child && session.launched.child.exitCode === null) {
+      try {
+        session.launched.child.kill();
+      } catch {
+        // ignore
+      }
+    }
     return true;
   }
 
@@ -1633,7 +1766,8 @@ export class BrowserManager {
 function safeHost(rawUrl?: string): string | undefined {
   if (!rawUrl) return undefined;
   try {
-    return new URL(rawUrl).hostname;
+    const u = new URL(rawUrl);
+    return u.port ? u.host : u.hostname;
   } catch {
     return undefined;
   }

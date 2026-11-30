@@ -2253,7 +2253,7 @@ export function buildDashboardHtml(token: string): string {
     const bList = document.getElementById('browsers-list');
     bList.innerHTML = ov.runningBrowsers.length === 0
       ? '<div class="empty">' + esc(tr('noBrowsers')) + '</div>'
-      : ov.runningBrowsers.map((b) => '<div class="row"><div class="row-body"><div class="row-title mono">' + esc(b.profile) + ' <span class="tag">' + esc(b.mode) + '</span></div><div class="row-sub mono">cdp 127.0.0.1:' + b.port + '</div></div><div class="row-end"><button class="btn sm" data-baction="focus" data-profile="' + esc(b.profile) + '">' + esc(tr('btnFocus')) + '</button><button class="btn sm primary" data-baction="watch" data-profile="' + esc(b.profile) + '">' + esc(tr('btnWatch')) + '</button><button class="btn sm danger" data-baction="close" data-profile="' + esc(b.profile) + '">' + esc(tr('btnSleep')) + '</button></div></div>').join('');
+      : ov.runningBrowsers.map((b) => '<div class="row"><div class="row-body"><div class="row-title mono">' + esc(b.profile) + ' <span class="tag">' + esc(b.mode) + '</span></div><div class="row-sub mono">' + (b.port > 0 ? ('cdp 127.0.0.1:' + b.port) : 'cdp pipe (private)') + '</div></div><div class="row-end"><button class="btn sm" data-baction="focus" data-profile="' + esc(b.profile) + '">' + esc(tr('btnFocus')) + '</button><button class="btn sm primary" data-baction="watch" data-profile="' + esc(b.profile) + '">' + esc(tr('btnWatch')) + '</button><button class="btn sm danger" data-baction="close" data-profile="' + esc(b.profile) + '">' + esc(tr('btnSleep')) + '</button></div></div>').join('');
 
     const c = cfgRes.config;
     document.getElementById('cfg-mode').value = c.browser.mode;
@@ -2359,7 +2359,7 @@ export function buildDashboardHtml(token: string): string {
         return '<button class="wp-item" type="button" data-watch-profile="' + esc(b.profile) + '" data-watch-label="' + esc(title) + '">' +
           '<span class="wp-icon">' + icon + '</span>' +
           '<div class="wp-body"><div class="wp-name"><span class="sb-led on"></span><span>' + esc(title) + '</span></div>' +
-          '<div class="wp-sub">' + esc(b.profile) + ' · cdp :' + b.port + ' · ' + esc(b.mode) + '</div></div>' +
+          '<div class="wp-sub">' + esc(b.profile) + ' · ' + (b.port > 0 ? ('cdp :' + b.port) : 'cdp pipe') + ' · ' + esc(b.mode) + '</div></div>' +
           '<span class="tag ok">' + esc(tr('wpLiveTag')) + '</span></button>';
       }).join('');
     }

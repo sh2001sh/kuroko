@@ -31,13 +31,15 @@ import {
 import {
   createVaultProvider,
   getPolicyLockStatus,
+  initDaemonControlToken,
   lockPolicy,
   parseTotpInput,
   siteCredentialKey,
   unlockPolicy,
+  verifyControlToken,
   type VaultProvider,
 } from '@kuroko/vault';
-import { BrowserManager } from './browser-manager.js';
+import { BrowserManager, PolicyBlockedError } from './browser-manager.js';
 import { readBundledNativePluginYaml } from './bundled-catalog.js';
 import { buildCapabilitiesSnapshot, enrichAccount } from './capabilities.js';
 import { DashboardUiServer } from './ui-server.js';
@@ -56,6 +58,8 @@ export class KurokoDaemonServer {
   private uiServer: DashboardUiServer | null = null;
   private ttlTimer?: NodeJS.Timeout;
   private startedAt = Date.now();
+  private controlToken = '';
+  private controlTokenSource: 'env' | 'os-keychain' | 'ephemeral-memory' = 'ephemeral-memory';
 
   constructor(private readonly paths: KurokoPaths, vaultOverride?: VaultProvider) {
     ensureKurokoDirs(paths);
@@ -70,6 +74,29 @@ export class KurokoDaemonServer {
     this.browsers = new BrowserManager(paths, this.config, this.policy, this.vault, this.allowStore);
   }
 
+  /** Returns the active in-memory 256-bit Control-Plane token (for in-process UI & tests). */
+  getControlToken(): string {
+    return this.controlToken;
+  }
+
+  private requiresControlPlaneAuth(method: string, params: Record<string, unknown>): boolean {
+    if (method === 'mode.set') {
+      // Tightening back to standard is fail-safe; switching to YOLO requires human admin auth
+      return String(params.mode ?? '').toLowerCase() === 'yolo';
+    }
+    return (
+      method === 'mode.resume' ||
+      method === 'policy.unlock' ||
+      method === 'allow.add' ||
+      method === 'account.save' ||
+      method === 'account.setPermission' ||
+      method === 'account.remove' ||
+      method === 'vault.set' ||
+      method === 'vault.totpSet' ||
+      method === 'vault.delete'
+    );
+  }
+
   private refreshConfigs(): void {
     this.config = loadConfig(this.paths);
     this.policy = loadPolicy(this.paths);
@@ -77,6 +104,10 @@ export class KurokoDaemonServer {
   }
 
   async start(): Promise<void> {
+    const ctrl = await initDaemonControlToken(this.paths, this.config);
+    this.controlToken = ctrl.token;
+    this.controlTokenSource = ctrl.source;
+
     if (process.platform !== 'win32' && fs.existsSync(this.paths.socketPath)) {
       try {
         fs.unlinkSync(this.paths.socketPath);
@@ -173,14 +204,20 @@ export class KurokoDaemonServer {
       return await this.dispatch(req);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const isPolicyBlock = err instanceof PolicyBlockedError;
       this.audit.log({
         action: req.method,
         risk: req.method.startsWith('act.') ? 'write' : 'read',
-        status: 'error',
+        status: isPolicyBlock ? 'blocked' : 'error',
         cwd: typeof req.params?.cwd === 'string' ? req.params.cwd : undefined,
         detail: msg,
       });
-      return { id: req.id, ok: false, status: 'ERROR', error: msg };
+      return {
+        id: req.id,
+        ok: false,
+        status: isPolicyBlock ? 'BLOCKED_BY_POLICY' : 'ERROR',
+        error: msg,
+      };
     }
   }
 
@@ -203,6 +240,27 @@ export class KurokoDaemonServer {
   private async dispatch(req: IpcRequest): Promise<IpcResponse> {
     const { id, method, params = {} } = req;
     const { profile, cwd, untrustedProjectWarning } = this.resolveProfile(params);
+
+    // Control-Plane vs Data-Plane separation: reject unauthenticated IPC calls for human-only mutations
+    if (this.requiresControlPlaneAuth(method, params)) {
+      if (!verifyControlToken(this.controlToken, req.adminToken)) {
+        this.audit.log({
+          action: method,
+          risk: 'write',
+          status: 'blocked',
+          cwd,
+          profile,
+          detail: `ADMIN_AUTH_REQUIRED (control-plane IPC rejected; tokenSource=${this.controlTokenSource})`,
+        });
+        return {
+          id,
+          ok: false,
+          status: 'ADMIN_AUTH_REQUIRED',
+          error:
+            `Control-plane operation "${method}" requires human admin authorization. Perform it in "kuroko ui" or from an interactive human terminal (or set KUROKO_ADMIN_TOKEN).`,
+        };
+      }
+    }
 
     // Enforce OS Keychain / HMAC policy lock integrity before executing agent-facing operations
     const bypassIntegrityCheck =

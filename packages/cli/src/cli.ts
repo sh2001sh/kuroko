@@ -1,6 +1,7 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import readline from 'node:readline';
 import {
   AuditLogger,
   ContextManager,
@@ -8,6 +9,7 @@ import {
   loadConfig,
   saveConfig,
   type IpcResponse,
+  type KurokoPaths,
   type PermissionMode,
 } from '@kuroko/core';
 import { ConnectorRegistry, runGmailPkceOAuthFlow, runOutlookPkceOAuthFlow } from '@kuroko/connectors';
@@ -25,6 +27,7 @@ import {
   getPolicyLockStatus,
   lockPolicy,
   parseTotpInput,
+  readControlTokenFromKeychain,
   siteCredentialKey,
   unlockPolicy,
 } from '@kuroko/vault';
@@ -59,6 +62,48 @@ async function readStdinTrimmed(): Promise<string> {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
   }
   return Buffer.concat(chunks).toString('utf8').trim();
+}
+
+async function confirmInteractiveHuman(actionLabel: string): Promise<boolean> {
+  if (!process.stdin.isTTY || !process.stdout.isTTY) return false;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    const answer = await new Promise<string>((resolve) => {
+      rl.question(`[kuroko control-plane] Confirm "${actionLabel}"? [y/N]: `, resolve);
+    });
+    const clean = answer.trim().toLowerCase();
+    return clean === 'y' || clean === 'yes';
+  } finally {
+    rl.close();
+  }
+}
+
+/**
+ * Resolves a human Control-Plane admin token for privileged mutations:
+ * 1. Explicit KUROKO_ADMIN_TOKEN env (human scripts / CI / test harness).
+ * 2. Interactive human TTY terminal (prompts y/N unless --yes, then loads token from OS Keychain).
+ * 3. Non-TTY Agent subprocesses NEVER receive a token -> daemon rejects with ADMIN_AUTH_REQUIRED.
+ */
+async function resolveControlPlaneAdminToken(
+  paths: KurokoPaths,
+  actionLabel: string,
+  autoYesFlag: boolean,
+): Promise<{ authorized: boolean; adminToken?: string }> {
+  const envToken = (process.env.KUROKO_ADMIN_TOKEN ?? '').trim();
+  if (envToken.length >= 16) {
+    return { authorized: true, adminToken: envToken };
+  }
+  if (!process.stdin.isTTY || !process.stdout.isTTY) {
+    return { authorized: false };
+  }
+  if (!autoYesFlag) {
+    const ok = await confirmInteractiveHuman(actionLabel);
+    if (!ok) {
+      throw new Error(`Aborted control-plane operation "${actionLabel}".`);
+    }
+  }
+  const kcToken = await readControlTokenFromKeychain(paths);
+  return { authorized: true, adminToken: kcToken ?? undefined };
 }
 
 function assertIpcOk(res: IpcResponse, jsonMode: boolean): void {
@@ -165,9 +210,9 @@ function getCliVersion(): string {
   try {
     const pkgPath = new URL('../package.json', import.meta.url);
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version ?? '0.1.0';
+    return pkg.version ?? '0.2.0';
   } catch {
-    return '0.1.0';
+    return '0.2.0';
   }
 }
 
@@ -254,12 +299,35 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       const nextMode = sub as PermissionMode;
       const yoloBypassPolicy = !getBoolFlag(flags, 'no-bypass-policy');
+      let adminToken: string | undefined;
+      if (nextMode === 'yolo') {
+        const auth = await resolveControlPlaneAdminToken(paths, 'mode yolo', getBoolFlag(flags, 'yes'));
+        adminToken = auth.adminToken;
+        if (!auth.authorized && !(await isDaemonRunning(paths))) {
+          assertIpcOk(
+            {
+              id: 'cli',
+              ok: false,
+              status: 'ADMIN_AUTH_REQUIRED',
+              error:
+                'Switching to YOLO mode requires human admin authorization (interactive terminal, kuroko ui, or KUROKO_ADMIN_TOKEN).',
+            },
+            jsonMode,
+          );
+          return 1;
+        }
+      }
       if (await isDaemonRunning(paths)) {
-        const res = await callDaemon(paths, 'mode.set', {
-          mode: nextMode,
-          yoloBypassPolicy: nextMode === 'yolo' ? yoloBypassPolicy : undefined,
-          cwd,
-        });
+        const res = await callDaemon(
+          paths,
+          'mode.set',
+          {
+            mode: nextMode,
+            yoloBypassPolicy: nextMode === 'yolo' ? yoloBypassPolicy : undefined,
+            cwd,
+          },
+          { adminToken },
+        );
         assertIpcOk(res, jsonMode);
         if (!res.ok) return 1;
       } else {
@@ -314,6 +382,36 @@ export async function runCli(argv: string[]): Promise<number> {
         return 0;
       }
       if (sub === 'unlock') {
+        const auth = await resolveControlPlaneAdminToken(paths, 'policy unlock', getBoolFlag(flags, 'yes'));
+        if (await isDaemonRunning(paths)) {
+          const res = await callDaemon<{ unlocked: boolean }>(
+            paths,
+            'policy.unlock',
+            { cwd },
+            { adminToken: auth.adminToken },
+          );
+          assertIpcOk(res, jsonMode);
+          if (!res.ok) return 1;
+          printOutput(
+            jsonMode,
+            res.data,
+            res.data?.unlocked ? 'OK: unlocked policy.yaml integrity lock.' : 'Policy lock was not active.',
+          );
+          return 0;
+        }
+        if (!auth.authorized) {
+          assertIpcOk(
+            {
+              id: 'cli',
+              ok: false,
+              status: 'ADMIN_AUTH_REQUIRED',
+              error:
+                'Unlocking policy.yaml requires human admin authorization (interactive terminal, kuroko ui, or KUROKO_ADMIN_TOKEN).',
+            },
+            jsonMode,
+          );
+          return 1;
+        }
         const out = await unlockPolicy(paths, config);
         new AuditLogger(paths).log({ action: 'policy.unlock', risk: 'local', status: 'ok', cwd });
         printOutput(
@@ -375,11 +473,17 @@ export async function runCli(argv: string[]): Promise<number> {
         return 0;
       }
       const ttl = getStringFlag(flags, 'ttl') ?? '15m';
-      const res = await callDaemon<{ pattern: string; expiresAt: string }>(paths, 'allow.add', {
-        pattern: sub,
-        ttl,
-        cwd,
-      });
+      const auth = await resolveControlPlaneAdminToken(paths, `allow ${sub}`, getBoolFlag(flags, 'yes'));
+      const res = await callDaemon<{ pattern: string; expiresAt: string }>(
+        paths,
+        'allow.add',
+        {
+          pattern: sub,
+          ttl,
+          cwd,
+        },
+        { adminToken: auth.adminToken },
+      );
       assertIpcOk(res, jsonMode);
       if (!res.ok) return 1;
       printOutput(
@@ -487,7 +591,10 @@ export async function runCli(argv: string[]): Promise<number> {
           d.runningBrowsers.length === 0
             ? 'none'
             : d.runningBrowsers
-                .map((b) => `${b.profile} (${b.mode}, cdp=127.0.0.1:${b.port}, idle=${b.idleSeconds}s)`)
+                .map(
+                  (b) =>
+                    `${b.profile} (${b.mode}, cdp=${b.port === 0 ? 'pipe(private)' : `127.0.0.1:${b.port}`}, idle=${b.idleSeconds}s)`,
+                )
                 .join(', ');
         printOutput(
           jsonMode,
@@ -635,10 +742,16 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'delete') {
         const key = positional[2];
         if (!key) throw new Error('Usage: kuroko vault delete <KEY>');
-        const res = await callDaemon<{ key: string; deleted: boolean }>(paths, 'vault.delete', {
-          key,
-          cwd,
-        });
+        const auth = await resolveControlPlaneAdminToken(paths, `vault delete ${key}`, getBoolFlag(flags, 'yes'));
+        const res = await callDaemon<{ key: string; deleted: boolean }>(
+          paths,
+          'vault.delete',
+          {
+            key,
+            cwd,
+          },
+          { adminToken: auth.adminToken },
+        );
         assertIpcOk(res, jsonMode);
         if (!res.ok) return 1;
         printOutput(
@@ -926,10 +1039,15 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'pause' || cmd === 'resume') {
+      const auth =
+        cmd === 'resume'
+          ? await resolveControlPlaneAdminToken(paths, 'resume (release Kill-Switch)', getBoolFlag(flags, 'yes'))
+          : { authorized: true, adminToken: undefined };
       const res = await callDaemon<{ agentPaused: boolean }>(
         paths,
         cmd === 'pause' ? 'mode.pause' : 'mode.resume',
         { cwd },
+        { adminToken: auth.adminToken },
       );
       assertIpcOk(res, jsonMode);
       if (!res.ok) return 1;
@@ -1032,22 +1150,28 @@ export async function runCli(argv: string[]): Promise<number> {
         else if (getBoolFlag(flags, 'password-stdin')) password = await readStdinTrimmed();
         else if (getBoolFlag(flags, 'totp-stdin')) totp = await readStdinTrimmed();
 
-        const res = await callDaemon<{ account: EnrichedAccountCapability }>(paths, 'account.save', {
-          id: target,
-          provider: getStringFlag(flags, 'provider') ?? target,
-          label: getStringFlag(flags, 'label'),
-          domain: getStringFlag(flags, 'domain'),
-          loginUrl: getStringFlag(flags, 'login-url'),
-          consoleUrl: getStringFlag(flags, 'console-url'),
-          username: getStringFlag(flags, 'username'),
-          permission: getStringFlag(flags, 'permission') ?? 'autonomous',
-          pluginName: getStringFlag(flags, 'plugin'),
-          notes: getStringFlag(flags, 'notes'),
-          apiKey,
-          password,
-          totp,
-          cwd,
-        });
+        const auth = await resolveControlPlaneAdminToken(paths, `account add ${target}`, getBoolFlag(flags, 'yes'));
+        const res = await callDaemon<{ account: EnrichedAccountCapability }>(
+          paths,
+          'account.save',
+          {
+            id: target,
+            provider: getStringFlag(flags, 'provider') ?? target,
+            label: getStringFlag(flags, 'label'),
+            domain: getStringFlag(flags, 'domain'),
+            loginUrl: getStringFlag(flags, 'login-url'),
+            consoleUrl: getStringFlag(flags, 'console-url'),
+            username: getStringFlag(flags, 'username'),
+            permission: getStringFlag(flags, 'permission') ?? 'autonomous',
+            pluginName: getStringFlag(flags, 'plugin'),
+            notes: getStringFlag(flags, 'notes'),
+            apiKey,
+            password,
+            totp,
+            cwd,
+          },
+          { adminToken: auth.adminToken },
+        );
         assertIpcOk(res, jsonMode);
         if (!res.ok) return 1;
         const a = res.data!.account;
@@ -1065,10 +1189,16 @@ export async function runCli(argv: string[]): Promise<number> {
         if (!acctId || !perm) {
           throw new Error('Usage: kuroko account set-perm <id> <autonomous|read-only|paused>');
         }
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `account set-perm ${acctId} ${perm}`,
+          getBoolFlag(flags, 'yes'),
+        );
         const res = await callDaemon<{ account: { id: string; permission: string } }>(
           paths,
           'account.setPermission',
           { id: acctId, permission: perm, cwd },
+          { adminToken: auth.adminToken },
         );
         assertIpcOk(res, jsonMode);
         if (!res.ok) return 1;
@@ -1148,10 +1278,16 @@ export async function runCli(argv: string[]): Promise<number> {
       if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
         const acctId = positional[2];
         if (!acctId) throw new Error('Usage: kuroko account remove <id>');
-        const res = await callDaemon<{ id: string; deleted: boolean }>(paths, 'account.remove', {
-          id: acctId,
-          cwd,
-        });
+        const auth = await resolveControlPlaneAdminToken(paths, `account remove ${acctId}`, getBoolFlag(flags, 'yes'));
+        const res = await callDaemon<{ id: string; deleted: boolean }>(
+          paths,
+          'account.remove',
+          {
+            id: acctId,
+            cwd,
+          },
+          { adminToken: auth.adminToken },
+        );
         assertIpcOk(res, jsonMode);
         if (!res.ok) return 1;
         printOutput(

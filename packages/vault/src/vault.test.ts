@@ -11,12 +11,14 @@ import {
   generateStrongPassword,
   generateTotpCode,
   getPolicyLockStatus,
+  initDaemonControlToken,
   lockPolicy,
   OnePasswordCliVault,
   OsKeychainMasterKeyStore,
   parseTotpInput,
   siteCredentialKey,
   unlockPolicy,
+  verifyControlToken,
 } from './index.js';
 
 describe('@kuroko/vault envelope encryption', () => {
@@ -386,6 +388,23 @@ process.exit(1);
       assert.equal(unlocked.unlocked, true);
       const after = await getPolicyLockStatus(paths, cfg);
       assert.equal(after.locked, false);
+
+      // Control-plane token generation & constant-time verification (never written to disk!)
+      const ctrl = await initDaemonControlToken(paths, cfg);
+      assert.equal(ctrl.token.length, 64);
+      assert.equal(ctrl.source, 'ephemeral-memory');
+      assert.equal(verifyControlToken(ctrl.token, ctrl.token), true);
+      assert.equal(verifyControlToken(ctrl.token, `${ctrl.token.slice(0, -1)}0`), false);
+      assert.equal(verifyControlToken(ctrl.token, undefined), false);
+      assert.equal(verifyControlToken(ctrl.token, 'short'), false);
+      // Verify no file inside tmp contains the plaintext control token
+      const files = fs.readdirSync(tmp);
+      for (const f of files) {
+        const full = path.join(tmp, f);
+        if (fs.statSync(full).isFile()) {
+          assert.ok(!fs.readFileSync(full, 'utf8').includes(ctrl.token), `Control token leaked to ${f}!`);
+        }
+      }
     } finally {
       if (prevEnv === undefined) delete process.env.KUROKO_VAULT_PROVIDER;
       else process.env.KUROKO_VAULT_PROVIDER = prevEnv;

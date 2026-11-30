@@ -163,6 +163,26 @@ export class SecretRedactor {
         const b64 = Buffer.from(secret, 'utf8').toString('base64');
         if (b64 !== secret && b64.length >= 8) {
           variants.push({ value: b64, label: 'known_secret_b64' });
+          const b64NoPad = b64.replace(/=+$/, '');
+          if (b64NoPad.length >= 8 && b64NoPad !== b64) {
+            variants.push({ value: b64NoPad, label: 'known_secret_b64' });
+          }
+        }
+        const b64Lf = Buffer.from(`${secret}\n`, 'utf8').toString('base64');
+        if (b64Lf.length >= 8) {
+          variants.push({ value: b64Lf, label: 'known_secret_b64_lf' });
+        }
+        const b64CrLf = Buffer.from(`${secret}\r\n`, 'utf8').toString('base64');
+        if (b64CrLf.length >= 8) {
+          variants.push({ value: b64CrLf, label: 'known_secret_b64_crlf' });
+        }
+        const b64Url = Buffer.from(secret, 'utf8').toString('base64url');
+        if (b64Url !== secret && b64Url.length >= 8) {
+          variants.push({ value: b64Url, label: 'known_secret_b64url' });
+        }
+        const hex = Buffer.from(secret, 'utf8').toString('hex');
+        if (hex.length >= 16) {
+          variants.push({ value: hex, label: 'known_secret_hex' });
         }
         const urlEnc = encodeURIComponent(secret);
         if (urlEnc !== secret) {

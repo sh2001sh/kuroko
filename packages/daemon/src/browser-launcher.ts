@@ -1,6 +1,7 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import { promisify } from 'node:util';
 import type { BrowserMode, KurokoConfig, KurokoPaths } from '@kuroko/core';
 import { getProfileDir } from '@kuroko/core';
@@ -18,8 +19,12 @@ export interface LaunchedBrowser {
   profileDir: string;
   executablePath: string;
   mode: BrowserMode;
+  transport: 'pipe' | 'port';
   port: number;
   wsUrl: string;
+  pipeWrite?: Writable;
+  pipeRead?: Readable;
+  child?: ChildProcess;
   pid?: number;
 }
 
@@ -335,8 +340,9 @@ export async function launchIsolatedBrowser(options: {
   }
 
   const mode = options.modeOverride ?? options.config.browser.mode;
+  const usePortTransport = (process.env.KUROKO_CDP_TRANSPORT ?? '').toLowerCase() === 'port';
   const chromeArgs = [
-    '--remote-debugging-port=0',
+    usePortTransport ? '--remote-debugging-port=0' : '--remote-debugging-pipe',
     `--user-data-dir=${profileDir}`,
     '--no-first-run',
     '--no-default-browser-check',
@@ -353,8 +359,41 @@ export async function launchIsolatedBrowser(options: {
   }
   if (mode === 'headless') {
     chromeArgs.push('--headless=new');
+  } else if (!usePortTransport) {
+    chromeArgs.push('--start-minimized');
   }
   chromeArgs.push('about:blank');
+
+  // Default hardened mode: private parent-child --remote-debugging-pipe (zero TCP port, zero DevToolsActivePort file!)
+  if (!usePortTransport) {
+    const child = spawn(detected.executablePath, chromeArgs, {
+      stdio: ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'],
+      windowsHide: mode === 'headless',
+    });
+    const pipeWrite = child.stdio[3] as Writable | null;
+    const pipeRead = child.stdio[4] as Readable | null;
+    if (!pipeWrite || !pipeRead) {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      throw new Error('Failed to open private CDP debugging pipe (fd 3 / fd 4) to Chromium.');
+    }
+    return {
+      profileName: options.profileName,
+      profileDir,
+      executablePath: detected.executablePath,
+      mode,
+      transport: 'pipe',
+      port: 0,
+      wsUrl: 'pipe://private',
+      pipeWrite,
+      pipeRead,
+      child,
+      pid: child.pid,
+    };
+  }
 
   let pid: number | undefined;
 
@@ -386,6 +425,7 @@ export async function launchIsolatedBrowser(options: {
     profileDir,
     executablePath: detected.executablePath,
     mode,
+    transport: 'port',
     port,
     wsUrl,
     pid,

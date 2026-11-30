@@ -157,6 +157,19 @@ No cluttered sidebars — the entire local console is designed as a tactile **Di
 
 ---
 
+## Security & Threat Model (`v0.2.0`)
+
+`kuroko` enforces four core runtime security boundaries inside the daemon and CLI:
+
+- **Domain-Bound Blind Fill (`browser-fill-secret` / `browser-fill-totp`)** — Before injecting any password or TOTP code via CDP, `kuroko` inspects the live frame URL (`Page.getFrameTree`), rejects TOCTOU origin drift since the snapshot, refuses cross-domain / phishing-suffix / unbound secrets, and requires HTTPS (unless explicitly allowlisted in `policy.yaml`).
+- **Control-Plane vs. Data-Plane IPC Separation** — Privileged mutations (`mode yolo`, `resume`, `policy unlock`, `allow`, `account add/set-perm/remove`, `vault delete`) require a 256-bit constant-time `adminToken` stored only in daemon memory / OS Keychain (never written to disk). Non-TTY Agent subprocesses are rejected with `ADMIN_AUTH_REQUIRED`, while authenticated `kuroko ui` and interactive human terminals remain seamless.
+- **Zero-Port Private CDP (`--remote-debugging-pipe`)** — Isolated Chromium instances communicate over private inherited parent-child pipes (fd 3/4) with zero open TCP debugging ports and no `DevToolsActivePort` file on disk.
+- **Hardened Local Execution (`kuroko run` / `act env-write`)** — Both commands enforce the Global Kill-Switch (`pause`), Policy Lock SHA-256 tamper verification, per-account permissions, command denylist/allowlist (`run_denied_commands` / `run_allowed_commands`), and streaming redaction of raw, `base64` (including `\n`/`\r\n`), `base64url`, `hex`, and reversed secret variants.
+
+> **Honest Threat-Model Boundary**: `kuroko` protects credentials from entering LLM contexts, tool outputs, prompt-injection blind-fills, local CDP port sniffing, and accidental Agent self-escalation. However, if a hostile Agent runs arbitrary shell commands under the **same OS user** without a sandbox, it still shares OS-user privileges with your local machine. Prefer **`os-keychain`**, **`1password-cli`**, or **`bitwarden-cli`** over `file-key`, and isolate untrusted Agents inside containers or a dedicated OS user for high-value production credentials.
+
+---
+
 ## Essential CLI Reference
 
 | Command | Purpose |

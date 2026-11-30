@@ -454,11 +454,26 @@ describe('kuroko end-to-end (Real Chrome CDP + Daemon + CLI + Vault + Redactor)'
       KUROKO_HOME: homeDir,
       KUROKO_VAULT_PROVIDER: 'file-key',
     };
+    const adminEnv: NodeJS.ProcessEnv = {
+      ...env,
+      KUROKO_ADMIN_TOKEN: daemon.getControlToken(),
+    };
 
     try {
       // 1. Open mock console & snapshot
       const openRes = await runKuroko(['browser', 'open', `${baseUrl}/api-keys`], env, workDir);
       assert.equal(openRes.code, 0, openRes.stderr);
+
+      // P0-4: Verify Chrome runs over private --remote-debugging-pipe (zero TCP port & no DevToolsActivePort file!)
+      const devToolsPortFile = path.join(paths.profilesDir, 'sandbox', 'DevToolsActivePort');
+      assert.equal(
+        fs.existsSync(devToolsPortFile),
+        false,
+        `Unexpected DevToolsActivePort file found at ${devToolsPortFile} — CDP TCP port should not be exposed!`,
+      );
+      const daemonStatus = await runKuroko(['daemon', 'status'], env, workDir);
+      assert.equal(daemonStatus.code, 0, daemonStatus.stderr);
+      assert.ok(daemonStatus.stdout.includes('cdp=pipe(private)'), daemonStatus.stdout);
 
       const snap1 = await runKuroko(['browser', 'snapshot', '--json'], env, workDir);
       assert.equal(snap1.code, 0, snap1.stderr);
@@ -577,7 +592,7 @@ describe('kuroko end-to-end (Real Chrome CDP + Daemon + CLI + Vault + Redactor)'
       assert.ok(!capExec.stdout.includes(MOCK_CLIP_EXEC_SECRET));
       assert.equal(await vault.getSecretInternal('GH_TOKEN'), MOCK_CLIP_EXEC_SECRET);
 
-      // 8. Blind Consumption: kuroko run --with injects secret AND redacts raw + base64 leaks from stdout!
+      // 8. Blind Consumption: kuroko run --with injects secret AND redacts raw, base64, base64+LF, base64url & hex!
       const testScript = path.join(workDir, 'verify-secret.mjs');
       fs.writeFileSync(
         testScript,
@@ -586,6 +601,9 @@ const k = process.env.RESEND_API_KEY || '';
 console.log('LEN=' + k.length);
 console.log('ACCIDENTAL_RAW=' + k);
 console.log('ACCIDENTAL_B64=' + Buffer.from(k).toString('base64'));
+console.log('ACCIDENTAL_B64_LF=' + Buffer.from(k + '\\n').toString('base64'));
+console.log('ACCIDENTAL_B64URL=' + Buffer.from(k).toString('base64url'));
+console.log('ACCIDENTAL_HEX=' + Buffer.from(k).toString('hex'));
 `,
         'utf8',
       );
@@ -601,7 +619,28 @@ console.log('ACCIDENTAL_B64=' + Buffer.from(k).toString('base64'));
         !runRes.stdout.includes(Buffer.from(MOCK_DOM_SECRET).toString('base64')),
         'Base64 secret leaked from kuroko run!',
       );
+      assert.ok(
+        !runRes.stdout.includes(Buffer.from(`${MOCK_DOM_SECRET}\n`).toString('base64')),
+        'Base64+LF secret leaked from kuroko run!',
+      );
+      assert.ok(
+        !runRes.stdout.includes(Buffer.from(MOCK_DOM_SECRET).toString('base64url')),
+        'Base64url secret leaked from kuroko run!',
+      );
+      assert.ok(
+        !runRes.stdout.includes(Buffer.from(MOCK_DOM_SECRET).toString('hex')),
+        'Hex secret leaked from kuroko run!',
+      );
       assert.ok(runRes.stdout.includes('[REDACTED]'));
+
+      // P0-3: Denylisted exfil commands (e.g. base64 / env / printenv) MUST be blocked by kuroko run
+      const deniedRun = await runKuroko(
+        ['run', '--with', 'RESEND_API_KEY', '--', 'base64'],
+        env,
+        workDir,
+      );
+      assert.notEqual(deniedRun.code, 0);
+      assert.ok(deniedRun.stderr.includes('BLOCKED_BY_POLICY'), deniedRun.stderr);
 
       // 9. env-write blocked without .gitignore, allowed with .gitignore
       const envBlocked = await runKuroko(
@@ -620,7 +659,7 @@ console.log('ACCIDENTAL_B64=' + Buffer.from(k).toString('base64'));
       assert.ok(!envOk.stdout.includes(MOCK_DOM_SECRET));
       assert.ok(fs.readFileSync(path.join(workDir, '.env'), 'utf8').includes(`RESEND_API_KEY=${MOCK_DOM_SECRET}`));
 
-      // 10. Blind Fill on /signup with auto-generated strong password
+      // 10. Blind Fill on /signup: P0-1 Domain Binding blocks cross-domain & unbound fills, allows matching host
       assert.equal((await runKuroko(['browser', 'open', `${baseUrl}/signup`], env, workDir)).code, 0);
       const signupSnap = JSON.parse(
         (await runKuroko(['browser', 'snapshot', '--json'], env, workDir)).stdout,
@@ -629,7 +668,8 @@ console.log('ACCIDENTAL_B64=' + Buffer.from(k).toString('base64'));
       const regRef = /(@e\d+)\s+\[button[^\]]*\]\s+"Register"/.exec(signupSnap.data.untrusted_content)?.[1];
       assert.ok(pwRef && regRef);
 
-      const fillRes = await runKuroko(
+      // P0-1a: Cross-domain --site example.com on 127.0.0.1:<port> MUST be rejected!
+      const crossDomainFill = await runKuroko(
         [
           'act',
           'browser-fill-secret',
@@ -645,8 +685,47 @@ console.log('ACCIDENTAL_B64=' + Buffer.from(k).toString('base64'));
         env,
         workDir,
       );
+      assert.notEqual(crossDomainFill.code, 0);
+      assert.ok(crossDomainFill.stderr.includes('BLOCKED_BY_POLICY'), crossDomainFill.stderr);
+
+      // P0-1b: Filling an unbound secret (no site metadata) into a webpage MUST be rejected!
+      await vault.setSecret('UNBOUND_GLOBAL_SECRET', ['unbound', 'secret', 'value', '998877'].join('_'));
+      const unboundFill = await runKuroko(
+        [
+          'act',
+          'browser-fill-secret',
+          pwRef,
+          '--key',
+          'UNBOUND_GLOBAL_SECRET',
+          '--snap',
+          signupSnap.meta.snap_id,
+        ],
+        env,
+        workDir,
+      );
+      assert.notEqual(unboundFill.code, 0);
+      assert.ok(unboundFill.stderr.includes('BLOCKED_BY_POLICY'), unboundFill.stderr);
+
+      // P0-1c: Matching site binding (127.0.0.1:<port>) generates & fills cleanly!
+      const localHostSite = `127.0.0.1:${port}`;
+      const fillRes = await runKuroko(
+        [
+          'act',
+          'browser-fill-secret',
+          pwRef,
+          '--site',
+          localHostSite,
+          '--field',
+          'password',
+          '--create-if-missing',
+          '--snap',
+          signupSnap.meta.snap_id,
+        ],
+        env,
+        workDir,
+      );
       assert.equal(fillRes.code, 0, fillRes.stderr);
-      const storedPw = await vault.getSecretInternal('site:example.com:password');
+      const storedPw = await vault.getSecretInternal(`site:127.0.0.1_${port}:password`);
       assert.ok(storedPw && storedPw.length === 24);
       assert.ok(!fillRes.stdout.includes(storedPw), 'Generated password leaked to stdout!');
 
@@ -1013,6 +1092,14 @@ actions:
       });
       assert.equal(totpUiRes.status, 200);
 
+      // Also enroll a TOTP seed bound specifically to the allowlisted local test origin
+      const totpLocalUiRes = await fetch(`${uiBase}/api/vault/totp`, {
+        method: 'POST',
+        headers: uiHeaders,
+        body: JSON.stringify({ site: `127.0.0.1:${port}`, secretOrUri: 'JBSWY3DPEHPK3PXP' }),
+      });
+      assert.equal(totpLocalUiRes.status, 200);
+
       const sseCaptured = await readUntilSse('ui.vaultTotpSet');
       sseAc.abort();
       assert.ok(sseCaptured.includes('ui.vaultSet'), sseCaptured);
@@ -1067,7 +1154,7 @@ actions:
       const afterShadow = await runKuroko(['browser', 'snapshot'], env, workDir);
       assert.ok(afterShadow.stdout.includes('SHADOW_CLICKED=YES'), afterShadow.stdout);
 
-      // 22. TOTP 2FA Blind-Fill from Vault seed (enrolled via UI above)
+      // 22. TOTP 2FA Blind-Fill from Vault seed: P0-1 blocks cross-domain TOTP & API key, allows matching origin
       assert.equal((await runKuroko(['browser', 'open', `${baseUrl}/totp-check`], env, workDir)).code, 0);
       const totpSnap = JSON.parse(
         (await runKuroko(['browser', 'snapshot', '--json'], env, workDir)).stdout,
@@ -1075,8 +1162,27 @@ actions:
       const otpRef = /(@e\d+)\s+\[textbox[^\]]*\]\s+"TOTP Code"/.exec(totpSnap.data.untrusted_content)?.[1];
       const otpBtnRef = /(@e\d+)\s+\[button[^\]]*\]\s+"Verify TOTP"/.exec(totpSnap.data.untrusted_content)?.[1];
       assert.ok(otpRef && otpBtnRef);
-      const fillTotpRes = await runKuroko(
+
+      // P0-1: Filling TOTP bound to "totp.test" or secret bound to "ui.test" onto 127.0.0.1:<port> MUST fail!
+      const badTotpRes = await runKuroko(
         ['act', 'browser-fill-totp', otpRef, '--site', 'totp.test', '--snap', totpSnap.meta.snap_id],
+        env,
+        workDir,
+      );
+      assert.notEqual(badTotpRes.code, 0);
+      assert.ok(badTotpRes.stderr.includes('BLOCKED_BY_POLICY'), badTotpRes.stderr);
+
+      const badKeyFill = await runKuroko(
+        ['act', 'browser-fill-secret', otpRef, '--key', 'UI_ADDED_KEY', '--snap', totpSnap.meta.snap_id],
+        env,
+        workDir,
+      );
+      assert.notEqual(badKeyFill.code, 0);
+      assert.ok(badKeyFill.stderr.includes('BLOCKED_BY_POLICY'), badKeyFill.stderr);
+
+      // Matching origin-bound TOTP seed succeeds!
+      const fillTotpRes = await runKuroko(
+        ['act', 'browser-fill-totp', otpRef, '--site', `127.0.0.1:${port}`, '--snap', totpSnap.meta.snap_id],
         env,
         workDir,
       );
@@ -1160,30 +1266,53 @@ actions:
       assert.ok(netErrs.stdout.includes('/api/net-missing'), netErrs.stdout);
       assert.ok(!netErrs.stdout.includes('/api/net-ping'), netErrs.stdout);
 
-      // 24. Policy Lock anti-tamper guard + Ephemeral Allow + YOLO Mode switch
+      // 24. Policy Lock anti-tamper guard + P0-2 Control-Plane IPC auth + Ephemeral Allow + YOLO Mode switch
       assert.equal((await runKuroko(['policy', 'lock'], env, workDir)).code, 0);
       const origPolBytes = fs.readFileSync(paths.policyFile, 'utf8');
       fs.appendFileSync(paths.policyFile, '\n# rogue edit\n', 'utf8');
       const blockedTamper = await runKuroko(['browser', 'tabs'], env, workDir);
       assert.notEqual(blockedTamper.code, 0);
       assert.ok(blockedTamper.stderr.includes('POLICY_TAMPERED'), blockedTamper.stderr);
+      // P0-3: Tampered policy.yaml also blocks local `kuroko run` & `act env-write`!
+      const runTampered = await runKuroko(['run', '--with', 'RESEND_API_KEY', '--', process.execPath, '-e', 'console.log(1)'], env, workDir);
+      assert.notEqual(runTampered.code, 0);
+      assert.ok(runTampered.stderr.includes('POLICY_TAMPERED'), runTampered.stderr);
       fs.writeFileSync(paths.policyFile, origPolBytes, 'utf8');
       assert.equal((await runKuroko(['browser', 'tabs'], env, workDir)).code, 0);
-      assert.equal((await runKuroko(['policy', 'unlock'], env, workDir)).code, 0);
 
-      assert.equal((await runKuroko(['allow', 'dev-ephemeral.local:4000', '--ttl', '5m'], env, workDir)).code, 0);
+      // P0-2: Unprivileged non-TTY Agent cannot unlock policy, add allowlist, switch to YOLO, or mutate accounts/vault!
+      const unauthUnlock = await runKuroko(['policy', 'unlock'], env, workDir);
+      assert.notEqual(unauthUnlock.code, 0);
+      assert.ok(unauthUnlock.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthUnlock.stderr);
+      assert.equal((await runKuroko(['policy', 'unlock'], adminEnv, workDir)).code, 0);
+
+      const unauthAllow = await runKuroko(['allow', 'dev-ephemeral.local:4000', '--ttl', '5m'], env, workDir);
+      assert.notEqual(unauthAllow.code, 0);
+      assert.ok(unauthAllow.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthAllow.stderr);
+      assert.equal((await runKuroko(['allow', 'dev-ephemeral.local:4000', '--ttl', '5m'], adminEnv, workDir)).code, 0);
       const allowList = await runKuroko(['allow', 'list'], env, workDir);
       assert.ok(allowList.stdout.includes('dev-ephemeral.local:4000'));
       assert.equal((await runKuroko(['allow', 'remove', 'dev-ephemeral.local:4000'], env, workDir)).code, 0);
 
-      assert.equal((await runKuroko(['mode', 'yolo'], env, workDir)).code, 0);
+      const unauthYolo = await runKuroko(['mode', 'yolo'], env, workDir);
+      assert.notEqual(unauthYolo.code, 0);
+      assert.ok(unauthYolo.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthYolo.stderr);
+      assert.equal((await runKuroko(['mode', 'yolo'], adminEnv, workDir)).code, 0);
       assert.ok((await runKuroko(['mode', 'status'], env, workDir)).stdout.includes('permission mode: yolo'));
       assert.equal((await runKuroko(['mode', 'standard'], env, workDir)).code, 0);
 
       // 24b. Unified Account Center + Per-Account Permission Enforcement + Capabilities + Global Kill-Switch
-      const addAcct = await runKuroko(
+      const unauthAddAcct = await runKuroko(
         ['account', 'add', 'local-demo-acct', '--domain', `127.0.0.1:${port}`, '--plugin', 'local-demo', '--username', 'tester@local.dev', '--permission', 'read-only'],
         env,
+        workDir,
+      );
+      assert.notEqual(unauthAddAcct.code, 0);
+      assert.ok(unauthAddAcct.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthAddAcct.stderr);
+
+      const addAcct = await runKuroko(
+        ['account', 'add', 'local-demo-acct', '--domain', `127.0.0.1:${port}`, '--plugin', 'local-demo', '--username', 'tester@local.dev', '--permission', 'read-only'],
+        adminEnv,
         workDir,
       );
       assert.equal(addAcct.code, 0, addAcct.stderr);
@@ -1197,8 +1326,11 @@ actions:
       assert.notEqual(blockedWriteByAcct.code, 0);
       assert.ok(blockedWriteByAcct.stderr.includes('BLOCKED_BY_POLICY'));
 
-      // Upgrade account permission to autonomous -> write action immediately succeeds!
-      assert.equal((await runKuroko(['account', 'set-perm', 'local-demo-acct', 'autonomous'], env, workDir)).code, 0);
+      // P0-2: Agent cannot self-elevate account permission; authorized human can!
+      const unauthPerm = await runKuroko(['account', 'set-perm', 'local-demo-acct', 'autonomous'], env, workDir);
+      assert.notEqual(unauthPerm.code, 0);
+      assert.ok(unauthPerm.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthPerm.stderr);
+      assert.equal((await runKuroko(['account', 'set-perm', 'local-demo-acct', 'autonomous'], adminEnv, workDir)).code, 0);
       assert.equal((await runKuroko(['act', 'api', 'local-demo', 'do-write'], env, workDir)).code, 0);
 
       // Watch Done on an account profile automatically marks that account's session as verified!
@@ -1224,14 +1356,36 @@ actions:
       assert.ok(Boolean(verifiedAcct?.sessionVerifiedAt), 'expected Watch Done to auto-verify account session');
       await runKuroko(['browser', 'close', '--profile', 'acct-local-demo-acct'], env, workDir);
 
-      // Global Kill-Switch (`kuroko pause`) blocks agent actions until `kuroko resume`!
+      // Global Kill-Switch (`kuroko pause`) blocks browser, `kuroko run`, and `act env-write`; Agent cannot self-resume!
       assert.equal((await runKuroko(['pause'], env, workDir)).code, 0);
       const pausedTabs = await runKuroko(['browser', 'tabs'], env, workDir);
       assert.notEqual(pausedTabs.code, 0);
       assert.ok(pausedTabs.stderr.includes('BLOCKED_BY_POLICY'));
-      assert.equal((await runKuroko(['resume'], env, workDir)).code, 0);
+      // P0-3: `kuroko run` & `act env-write` MUST obey Global Kill-Switch!
+      const pausedRun = await runKuroko(['run', '--with', 'RESEND_API_KEY', '--', process.execPath, testScript], env, workDir);
+      assert.notEqual(pausedRun.code, 0);
+      assert.ok(pausedRun.stderr.includes('BLOCKED_BY_POLICY'), pausedRun.stderr);
+      const pausedEnvWrite = await runKuroko(['act', 'env-write', '--key', 'RESEND_API_KEY', '--file', '.env'], env, workDir);
+      assert.notEqual(pausedEnvWrite.code, 0);
+      assert.ok(pausedEnvWrite.stderr.includes('BLOCKED_BY_POLICY'), pausedEnvWrite.stderr);
+
+      // P0-2: Agent cannot call `kuroko resume` without admin auth!
+      const unauthResume = await runKuroko(['resume'], env, workDir);
+      assert.notEqual(unauthResume.code, 0);
+      assert.ok(unauthResume.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthResume.stderr);
+      assert.equal((await runKuroko(['resume'], adminEnv, workDir)).code, 0);
       assert.equal((await runKuroko(['browser', 'tabs'], env, workDir)).code, 0);
-      assert.equal((await runKuroko(['account', 'remove', 'local-demo-acct'], env, workDir)).code, 0);
+
+      // P0-2: Agent cannot remove account or delete vault key without admin auth!
+      const unauthRmAcct = await runKuroko(['account', 'remove', 'local-demo-acct'], env, workDir);
+      assert.notEqual(unauthRmAcct.code, 0);
+      assert.ok(unauthRmAcct.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthRmAcct.stderr);
+      assert.equal((await runKuroko(['account', 'remove', 'local-demo-acct'], adminEnv, workDir)).code, 0);
+
+      const unauthDelVault = await runKuroko(['vault', 'delete', 'UI_ADDED_KEY'], env, workDir);
+      assert.notEqual(unauthDelVault.code, 0);
+      assert.ok(unauthDelVault.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthDelVault.stderr);
+      assert.equal((await runKuroko(['vault', 'delete', 'UI_ADDED_KEY'], adminEnv, workDir)).code, 0);
 
       // 25. Audit log contains entries and ZERO plaintext secrets (including magic link, handoff, UI vault, TOTP & downloads!)
       const auditRaw = fs.readFileSync(paths.auditFile, 'utf8');

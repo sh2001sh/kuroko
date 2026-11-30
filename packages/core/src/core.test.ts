@@ -9,6 +9,7 @@ import {
   ContextManager,
   DEFAULT_POLICY,
   EphemeralAllowStore,
+  evaluateSecretDomainBinding,
   evaluateUrlPolicy,
   getKurokoPaths,
   redactUrl,
@@ -98,16 +99,20 @@ describe('@kuroko/core policy & redaction', () => {
     assert.ok(!scrubbed.includes('tok999'));
     assert.ok(scrubbed.includes('page=2'));
 
-    // Streaming chunk-boundary redaction (raw + base64 + reversed)
+    // Streaming chunk-boundary redaction (raw + base64 + base64+LF + base64url + hex + reversed)
     const known = 'MyTopSecret_9988776655_Token!';
     const b64 = Buffer.from(known).toString('base64');
+    const b64Lf = Buffer.from(`${known}\n`).toString('base64');
+    const b64Url = Buffer.from(known).toString('base64url');
+    const hex = Buffer.from(known).toString('hex');
     const rev = known.split('').reverse().join('');
-    const fullStreamText = `part1=${known.slice(0, 10)}${known.slice(10)}\nb64=${b64}\nrev=${rev}\n`;
+    const fullStreamText = `part1=${known.slice(0, 10)}${known.slice(10)}\nb64=${b64}\nb64lf=${b64Lf}\nb64u=${b64Url}\nhex=${hex}\nrev=${rev}\n`;
     const chunks = [
       fullStreamText.slice(0, 12),
       fullStreamText.slice(12, 35),
-      fullStreamText.slice(35, 65),
-      fullStreamText.slice(65),
+      fullStreamText.slice(35, 75),
+      fullStreamText.slice(75, 130),
+      fullStreamText.slice(130),
     ];
 
     const transform = redactor.createRedactingTransform([known]);
@@ -122,8 +127,43 @@ describe('@kuroko/core policy & redaction', () => {
     const out = collected.join('');
     assert.ok(!out.includes(known));
     assert.ok(!out.includes(b64));
+    assert.ok(!out.includes(b64Lf));
+    assert.ok(!out.includes(b64Url));
+    assert.ok(!out.includes(hex));
     assert.ok(!out.includes(rev));
     assert.ok(out.includes('[REDACTED]'));
+  });
+
+  it('enforces strict domain binding for blind-fill secrets', () => {
+    // Exact HTTPS match & subdomain match allowed
+    assert.equal(evaluateSecretDomainBinding('https://github.com/login', 'github.com').allowed, true);
+    assert.equal(evaluateSecretDomainBinding('https://auth.github.com/login', 'github.com').allowed, true);
+    assert.equal(evaluateSecretDomainBinding('https://www.github.com/login', 'https://github.com/settings').allowed, true);
+
+    // Cross-domain, phishing lookalikes, unbound secrets, and bare TLDs MUST be rejected
+    assert.equal(evaluateSecretDomainBinding('https://evil.com/phish', 'github.com').allowed, false);
+    assert.equal(evaluateSecretDomainBinding('https://evil-github.com/login', 'github.com').allowed, false);
+    assert.equal(evaluateSecretDomainBinding('https://github.com.evil.com/login', 'github.com').allowed, false);
+    assert.equal(evaluateSecretDomainBinding('https://github.com/login', undefined).allowed, false);
+    assert.equal(evaluateSecretDomainBinding('https://github.com/login', '').allowed, false);
+    assert.equal(evaluateSecretDomainBinding('https://github.com/login', 'com').allowed, false);
+
+    // Non-HTTPS rejected unless explicitly allowlisted
+    assert.equal(evaluateSecretDomainBinding('http://github.com/login', 'github.com').allowed, false);
+    assert.equal(evaluateSecretDomainBinding('http://127.0.0.1:4321/login', '127.0.0.1:4321').allowed, false);
+    assert.equal(
+      evaluateSecretDomainBinding('http://127.0.0.1:4321/login', '127.0.0.1:4321', {
+        allowHttpHosts: ['127.0.0.1:4321'],
+      }).allowed,
+      true,
+    );
+    // Port mismatch on allowlisted host must still fail
+    assert.equal(
+      evaluateSecretDomainBinding('http://127.0.0.1:9999/login', '127.0.0.1:4321', {
+        allowHttpHosts: ['127.0.0.1:4321', '127.0.0.1:9999'],
+      }).allowed,
+      false,
+    );
   });
 
   it('neutralizes delimiter breakout attempts in untrusted content wrapper', () => {

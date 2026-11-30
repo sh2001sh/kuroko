@@ -2,14 +2,17 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  AccountManager,
   AuditLogger,
   checkEnvWritePolicy,
   loadConfig,
   loadPolicy,
   SecretRedactor,
+  type KurokoConfig,
   type KurokoPaths,
+  type KurokoPolicy,
 } from '@kuroko/core';
-import { createVaultProvider } from '@kuroko/vault';
+import { createVaultProvider, getPolicyLockStatus } from '@kuroko/vault';
 
 export interface RunWithSecretsOptions {
   paths: KurokoPaths;
@@ -73,6 +76,94 @@ function quoteWindowsCmdLine(parts: string[]): string {
   return `"${escaped.join(' ')}"`;
 }
 
+function normalizeCommandBasename(cmd: string): string {
+  return path
+    .basename(cmd.trim())
+    .toLowerCase()
+    .replace(/\.(exe|cmd|bat|com|ps1|sh)$/i, '');
+}
+
+async function enforceLocalSecretGuards(options: {
+  paths: KurokoPaths;
+  config: KurokoConfig;
+  policy: KurokoPolicy;
+  audit: AuditLogger;
+  action: 'run' | 'act.envWrite';
+  vaultKeys: string[];
+  cwd: string;
+  target: string;
+  requireAutonomousForAccount?: boolean;
+}): Promise<void> {
+  const { paths, config, audit, action, vaultKeys, cwd, target, requireAutonomousForAccount } = options;
+
+  // 1. Global Kill-Switch check
+  if (config.permissions.agent_paused) {
+    const reason =
+      '[BLOCKED_BY_POLICY] Agent access is currently paused by the user (Global Kill-Switch active). Ask the user to resume in kuroko ui or interactive terminal.';
+    audit.log({
+      action,
+      risk: action === 'run' ? 'exec' : 'write',
+      status: 'blocked',
+      cwd,
+      keyName: vaultKeys.join(','),
+      target,
+      detail: 'AGENT_PAUSED (Global Kill-Switch active)',
+    });
+    throw new Error(reason);
+  }
+
+  // 2. Policy Lock anti-tamper verification
+  const lockStatus = await getPolicyLockStatus(paths, config);
+  if (lockStatus.locked && !lockStatus.valid) {
+    const reason = `[POLICY_TAMPERED] ${lockStatus.reason ?? 'policy.yaml was modified while locked.'}`;
+    audit.log({
+      action,
+      risk: action === 'run' ? 'exec' : 'write',
+      status: 'blocked',
+      cwd,
+      keyName: vaultKeys.join(','),
+      target,
+      detail: reason,
+    });
+    throw new Error(reason);
+  }
+
+  // 3. Per-Account permission check for every vault key tied to an account
+  const accounts = new AccountManager(paths).list();
+  for (const key of vaultKeys) {
+    const linked = accounts.find(
+      (a) => a.vaultKeys.apiKey === key || a.vaultKeys.password === key || a.vaultKeys.totp === key,
+    );
+    if (!linked) continue;
+    if (linked.permission === 'paused') {
+      const reason = `[BLOCKED_BY_POLICY] Account "${linked.label}" (${linked.id}) is paused. Secret "${key}" cannot be used while paused.`;
+      audit.log({
+        action,
+        risk: action === 'run' ? 'exec' : 'write',
+        status: 'blocked',
+        cwd,
+        keyName: key,
+        target: linked.id,
+        detail: reason,
+      });
+      throw new Error(reason);
+    }
+    if (requireAutonomousForAccount && linked.permission !== 'autonomous') {
+      const reason = `[BLOCKED_BY_POLICY] Account "${linked.label}" (${linked.id}) has permission="${linked.permission}". Operation "${action}" requires "autonomous" permission.`;
+      audit.log({
+        action,
+        risk: 'write',
+        status: 'blocked',
+        cwd,
+        keyName: key,
+        target: linked.id,
+        detail: reason,
+      });
+      throw new Error(reason);
+    }
+  }
+}
+
 export async function runWithSecrets(options: RunWithSecretsOptions): Promise<number> {
   const { paths, keys, commandArgs, cwd } = options;
   if (keys.length === 0) {
@@ -86,6 +177,38 @@ export async function runWithSecrets(options: RunWithSecretsOptions): Promise<nu
   const policy = loadPolicy(paths);
   const vault = createVaultProvider(paths, config);
   const audit = new AuditLogger(paths);
+  const cmd = commandArgs[0]!;
+
+  const parsedVaultKeys = keys.map((keySpec) => {
+    const eqIdx = keySpec.indexOf('=');
+    return eqIdx === -1 ? keySpec.trim() : keySpec.slice(eqIdx + 1).trim();
+  });
+
+  await enforceLocalSecretGuards({
+    paths,
+    config,
+    policy,
+    audit,
+    action: 'run',
+    vaultKeys: parsedVaultKeys,
+    cwd,
+    target: cmd,
+  });
+
+  // Enforce run_allowed_commands / run_denied_commands from policy.yaml
+  const normCmd = normalizeCommandBasename(cmd);
+  const allowedList = (policy.actions.run_allowed_commands ?? []).map((c) => normalizeCommandBasename(c)).filter(Boolean);
+  const deniedList = (policy.actions.run_denied_commands ?? []).map((c) => normalizeCommandBasename(c)).filter(Boolean);
+  if (allowedList.length > 0 && !allowedList.includes(normCmd)) {
+    const reason = `[BLOCKED_BY_POLICY] Command "${cmd}" is not in policy.actions.run_allowed_commands (${allowedList.join(', ')}).`;
+    audit.log({ action: 'run', risk: 'exec', status: 'blocked', cwd, keyName: keys.join(','), target: cmd, detail: reason });
+    throw new Error(reason);
+  }
+  if (allowedList.length === 0 && deniedList.includes(normCmd)) {
+    const reason = `[BLOCKED_BY_POLICY] Command "${cmd}" is blocked in kuroko run to prevent raw secret dumping.`;
+    audit.log({ action: 'run', risk: 'exec', status: 'blocked', cwd, keyName: keys.join(','), target: cmd, detail: reason });
+    throw new Error(reason);
+  }
 
   const injectedEnv: Record<string, string> = {};
   const secretValues: string[] = [];
@@ -105,7 +228,6 @@ export async function runWithSecrets(options: RunWithSecretsOptions): Promise<nu
   }
 
   const redactor = new SecretRedactor(policy);
-  const cmd = commandArgs[0]!;
   const args = commandArgs.slice(1);
   const childEnv: NodeJS.ProcessEnv = { ...process.env, ...injectedEnv };
   const resolved = resolveCommandForSpawn(cmd, args, childEnv);
@@ -169,6 +291,18 @@ export async function writeEnvSecret(options: {
   const config = loadConfig(paths);
   const policy = loadPolicy(paths);
   const audit = new AuditLogger(paths);
+
+  await enforceLocalSecretGuards({
+    paths,
+    config,
+    policy,
+    audit,
+    action: 'act.envWrite',
+    vaultKeys: [vaultKey],
+    cwd,
+    target: file,
+    requireAutonomousForAccount: true,
+  });
 
   const yoloBypass =
     config.permissions.mode === 'yolo' && config.permissions.yolo_bypass_policy;

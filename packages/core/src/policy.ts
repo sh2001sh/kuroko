@@ -29,6 +29,10 @@ export interface KurokoPolicy {
   actions: {
     allow_env_write: boolean;
     require_gitignore_for_env: boolean;
+    /** Optional allowlist of executables permitted in `kuroko run` (empty = allow any non-denied binary). */
+    run_allowed_commands?: string[];
+    /** Executables blocked by default in `kuroko run` to prevent trivial secret dumping. */
+    run_denied_commands?: string[];
   };
 }
 
@@ -76,6 +80,8 @@ export const DEFAULT_POLICY: KurokoPolicy = {
   actions: {
     allow_env_write: true,
     require_gitignore_for_env: true,
+    run_allowed_commands: [],
+    run_denied_commands: ['env', 'printenv', 'set', 'base64', 'xxd', 'od', 'hexdump'],
   },
 };
 
@@ -432,6 +438,104 @@ export function checkEnvWritePolicy(
       reason: `Refusing to write secret to "${targetFile}": no .gitignore found ignoring "${baseName}". Create a .gitignore containing "${baseName}" first.`,
     };
   }
+}
+
+export function evaluateSecretDomainBinding(
+  currentUrl: string,
+  boundSite: string | undefined,
+  options: { allowHttpHosts?: string[] } = {},
+): { allowed: boolean; reason?: string } {
+  let parsed: URL;
+  try {
+    parsed = new URL(currentUrl);
+  } catch {
+    return { allowed: false, reason: `Cannot bind secret fill to invalid page URL "${currentUrl}".` };
+  }
+
+  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+  if (scheme !== 'https' && scheme !== 'http') {
+    return {
+      allowed: false,
+      reason: `Refusing to fill secret on non-HTTP(S) scheme "${parsed.protocol}".`,
+    };
+  }
+
+  const allowHttpHosts = options.allowHttpHosts ?? [];
+  if (scheme === 'http') {
+    const httpExplicitlyAllowed = allowHttpHosts.some((pat) => matchesUrlPattern(parsed, pat));
+    if (!httpExplicitlyAllowed) {
+      return {
+        allowed: false,
+        reason: `Refusing to fill secret over insecure HTTP on "${parsed.host}" (not in allow_hosts).`,
+      };
+    }
+  }
+
+  const rawBound = (boundSite ?? '').trim().toLowerCase();
+  if (!rawBound) {
+    return {
+      allowed: false,
+      reason: 'Secret has no bound site domain. Bind a site domain before blind-filling into browser forms.',
+    };
+  }
+
+  let normalizedBound = rawBound;
+  try {
+    if (rawBound.includes('://')) {
+      normalizedBound = new URL(rawBound).host.toLowerCase();
+    } else {
+      normalizedBound = new URL(`https://${rawBound}`).host.toLowerCase();
+    }
+  } catch {
+    normalizedBound = rawBound.replace(/^https?:\/\//, '').split('/')[0] ?? rawBound;
+  }
+  normalizedBound = normalizedBound.replace(/\.+$/, '');
+  if (!normalizedBound) {
+    return { allowed: false, reason: `Invalid bound site "${boundSite}".` };
+  }
+
+  const pageHostWithPort = parsed.port ? `${parsed.hostname.toLowerCase()}:${parsed.port}` : parsed.hostname.toLowerCase();
+  const pageHostname = parsed.hostname.toLowerCase();
+
+  // If bound site specifies an explicit port (e.g. 127.0.0.1:4321), require exact host:port equality.
+  if (normalizedBound.includes(':')) {
+    if (pageHostWithPort === normalizedBound) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason: `Domain binding mismatch: secret is bound to "${normalizedBound}", but active page is "${pageHostWithPort}".`,
+    };
+  }
+
+  // IP address binding requires exact hostname equality.
+  if (net.isIP(normalizedBound) !== 0 || normalizedBound === 'localhost') {
+    if (pageHostname === normalizedBound) {
+      return { allowed: true };
+    }
+    return {
+      allowed: false,
+      reason: `Domain binding mismatch: secret is bound to "${normalizedBound}", but active page is "${pageHostname}".`,
+    };
+  }
+
+  // Domain binding requires at least two DNS labels (never allow bare TLD like "com")
+  const labels = normalizedBound.split('.').filter(Boolean);
+  if (labels.length < 2) {
+    return {
+      allowed: false,
+      reason: `Refusing overly broad bound site "${normalizedBound}". Specify a full domain (e.g. "github.com").`,
+    };
+  }
+
+  if (pageHostname === normalizedBound || pageHostname.endsWith(`.${normalizedBound}`)) {
+    return { allowed: true };
+  }
+
+  return {
+    allowed: false,
+    reason: `Domain binding mismatch: secret is bound to "${normalizedBound}", but active page is "${pageHostname}".`,
+  };
 }
 
 function matchesSimpleGitignore(baseName: string, patterns: string[]): boolean {

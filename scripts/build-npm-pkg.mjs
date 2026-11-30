@@ -63,7 +63,7 @@ fs.copyFileSync(path.join(rootDir, 'LICENSE'), path.join(outDir, 'LICENSE'));
 // 4. Emit clean publishable package.json for kuroko-cli
 const releasePkg = {
   name: 'kuroko-cli',
-  version: rootPkg.version || '0.1.0',
+  version: rootPkg.version || '0.2.0',
   description:
     'Local-first user-to-harness identity, permission, zero-plaintext secret vault & isolated browser runtime for Coding Agents (Claude Code, Codex, DeepSeek Harness). Zero MCP.',
   license: 'MIT',

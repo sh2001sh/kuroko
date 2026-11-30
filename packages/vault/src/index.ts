@@ -7,3 +7,4 @@ export * from './bitwarden-vault.js';
 export * from './factory.js';
 export * from './totp.js';
 export * from './policy-lock.js';
+export * from './control-token.js';

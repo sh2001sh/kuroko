@@ -18,8 +18,9 @@ function sendRawOnce(
   method: string,
   params: Record<string, unknown>,
   timeoutMs = 30_000,
+  adminToken?: string,
 ): Promise<IpcResponse> {
-  const req = createIpcRequest(method, params);
+  const req = createIpcRequest(method, params, adminToken);
 
   return new Promise<IpcResponse>((resolve, reject) => {
     const socket = net.createConnection(socketPath);
@@ -112,7 +113,7 @@ export async function callDaemon<T = Record<string, unknown>>(
   paths: KurokoPaths,
   method: string,
   params: Record<string, unknown> = {},
-  options: { autoStart?: boolean; timeoutMs?: number } = {},
+  options: { autoStart?: boolean; timeoutMs?: number; adminToken?: string } = {},
 ): Promise<IpcResponse<T>> {
   const autoStart = options.autoStart ?? true;
   try {
@@ -121,6 +122,7 @@ export async function callDaemon<T = Record<string, unknown>>(
       method,
       params,
       options.timeoutMs ?? 30_000,
+      options.adminToken,
     )) as IpcResponse<T>;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -131,6 +133,7 @@ export async function callDaemon<T = Record<string, unknown>>(
         method,
         params,
         options.timeoutMs ?? 30_000,
+        options.adminToken,
       )) as IpcResponse<T>;
     }
     throw err;

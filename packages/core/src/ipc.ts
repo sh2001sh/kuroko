@@ -6,12 +6,14 @@ export type IpcStatus =
   | 'HUMAN_ACTION_REQUIRED'
   | 'BLOCKED_BY_POLICY'
   | 'POLICY_TAMPERED'
+  | 'ADMIN_AUTH_REQUIRED'
   | 'ERROR';
 
 export interface IpcRequest {
   id: string;
   method: string;
   params: Record<string, unknown>;
+  adminToken?: string;
 }
 
 export interface IpcResponse<T = unknown> {
@@ -23,12 +25,18 @@ export interface IpcResponse<T = unknown> {
   error?: string;
 }
 
-export function createIpcRequest(method: string, params: Record<string, unknown> = {}): IpcRequest {
-  return {
+export function createIpcRequest(
+  method: string,
+  params: Record<string, unknown> = {},
+  adminToken?: string,
+): IpcRequest {
+  const req: IpcRequest = {
     id: `req_${randomUUID().replace(/-/g, '').slice(0, 16)}`,
     method,
     params,
   };
+  if (adminToken) req.adminToken = adminToken;
+  return req;
 }
 
 export function encodeNdjson(msg: unknown): string {
