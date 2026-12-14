@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -8,6 +9,7 @@ import {
   redactUrl,
   SecretRedactor,
   summarizeSecretMask,
+  type BrowserEnginePreference,
   type BrowserMode,
   type IpcStatus,
   type KurokoConfig,
@@ -16,9 +18,26 @@ import {
   type UrlPolicyOptions,
 } from '@kuroko/core';
 import { generateTotpCode, siteCredentialKey, type VaultProvider } from '@kuroko/vault';
-import { launchIsolatedBrowser, type LaunchedBrowser } from './browser-launcher.js';
 import { CdpClient } from './cdp-client.js';
 import { createClipboardHook, type ClipboardHookConfig } from './clipboard-hook.js';
+import {
+  DistillStore,
+  synthesizeYamlApiDraft,
+  type CapturedApiExchange,
+  type DistilledMacroStep,
+  type DistillDraftMeta,
+  type DistilledMacroDefinition,
+} from './distiller.js';
+import {
+  AI_LITE_BLOCKED_URL_PATTERNS,
+  ChromiumEngineAdapter,
+  createStealthInitScript,
+  LightpandaEngineAdapter,
+  resolveDesiredEngine,
+  type EngineDetectionResult,
+  type EngineKind,
+  type LaunchedEngineInstance,
+} from './engines/index.js';
 import {
   normalizeSameSite,
   SessionHandoffServer,
@@ -26,8 +45,31 @@ import {
   type HandoffResult,
   type HandoffSessionInfo,
 } from './handoff-server.js';
-import { captureProtectedSnapshot, type SnapshotData, type SnapshotRefEntry } from './snapshot-engine.js';
+import {
+  type ExecPlanResult,
+  type ExecPlanStep,
+  type ExecStepResult,
+  type OpenLeaseOptions,
+  type PlanReturnMode,
+  type SessionLeaseInfo,
+} from './plan-types.js';
+import {
+  captureProtectedSnapshot,
+  computeSnapshotDiff,
+  extractReadableMarkdown,
+  formatCompactSnapshot,
+  type SnapshotData,
+  type SnapshotDiffResult,
+  type SnapshotRefEntry,
+} from './snapshot-engine.js';
 import { ScreencastWatchServer, type WatchSessionInfo } from './watch-server.js';
+import {
+  createWebMcpBridge,
+  discoverWebMcpTools,
+  invokeWebMcpTool,
+  type WebMcpBridgeConfig,
+  type WebMcpToolDescriptor,
+} from './webmcp-bridge.js';
 
 export interface NetworkLogEntry {
   requestId: string;
@@ -44,13 +86,42 @@ export interface NetworkLogEntry {
   _startMs: number;
 }
 
+interface DistillCaptureState {
+  active: boolean;
+  startedAt: string;
+  exchanges: CapturedApiExchange[];
+  recordedSteps: DistilledMacroStep[];
+  pendingReq: Map<string, Partial<CapturedApiExchange>>;
+}
+
+interface TabLease {
+  leaseId: string;
+  ownerAgentId: string;
+  profileName: string;
+  accountId?: string;
+  engine: EngineKind;
+  targetId: string;
+  cdpSessionId: string;
+  lastSnapshot?: SnapshotData;
+  snapCounter: number;
+  createdAt: string;
+  expiresAtMs: number;
+  ttlTimer?: NodeJS.Timeout;
+  distill?: DistillCaptureState;
+  watchServer?: ScreencastWatchServer;
+  queue: Promise<void>;
+}
+
 interface ProfileSession {
-  launched: LaunchedBrowser;
+  launched: LaunchedEngineInstance;
   cdp: CdpClient;
   clipboardHook: ClipboardHookConfig;
+  webmcpBridge: WebMcpBridgeConfig;
+  liteMode: boolean;
   activeTargetId: string;
   activeSessionId: string;
   attachedTargets: Map<string, string>; // targetId -> sessionId
+  claimedTargets: Set<string>; // targets leased to a TabLease
   iframeSessions: Map<string, { sessionId: string; url: string }>; // targetId -> OOPIF info
   networkLog: NetworkLogEntry[];
   networkIndex: Map<string, NetworkLogEntry>;
@@ -94,7 +165,11 @@ export class PolicyBlockedError extends Error {
 
 export class BrowserManager {
   private readonly sessions = new Map<string, ProfileSession>();
+  private readonly leases = new Map<string, TabLease>();
   private readonly allowStore: EphemeralAllowStore;
+  private readonly chromiumAdapter = new ChromiumEngineAdapter();
+  private readonly lightpandaAdapter = new LightpandaEngineAdapter();
+  private readonly distillStore: DistillStore;
 
   constructor(
     private readonly paths: KurokoPaths,
@@ -104,6 +179,34 @@ export class BrowserManager {
     allowStore?: EphemeralAllowStore,
   ) {
     this.allowStore = allowStore ?? new EphemeralAllowStore();
+    this.distillStore = new DistillStore(paths);
+  }
+
+  getDistillStore(): DistillStore {
+    return this.distillStore;
+  }
+
+  getEngineAvailability(): {
+    chromiumAvailable: boolean;
+    lightpandaAvailable: boolean;
+    chromiumDetail: string;
+    lightpandaDetail: string;
+  } {
+    const ch = this.chromiumAdapter.detect(this.paths, this.config);
+    const lp = this.lightpandaAdapter.detect(this.paths, this.config);
+    return {
+      chromiumAvailable: ch.available,
+      lightpandaAvailable: lp.available,
+      chromiumDetail: ch.detail,
+      lightpandaDetail: lp.detail,
+    };
+  }
+
+  detectEngines(): { chromium: EngineDetectionResult; lightpanda: EngineDetectionResult } {
+    return {
+      chromium: this.chromiumAdapter.detect(this.paths, this.config),
+      lightpanda: this.lightpandaAdapter.detect(this.paths, this.config),
+    };
   }
 
   getUrlPolicyOptions(): UrlPolicyOptions {
@@ -174,10 +277,26 @@ export class BrowserManager {
     }
   }
 
+  private async setLiteBlockingForSession(
+    cdp: CdpClient,
+    sessionId: string,
+    enabled: boolean,
+  ): Promise<void> {
+    await cdp
+      .send(
+        'Network.setBlockedURLs',
+        { urls: enabled ? AI_LITE_BLOCKED_URL_PATTERNS : [] },
+        sessionId,
+      )
+      .catch(() => {});
+  }
+
   private async attachAndHardenTarget(
     cdp: CdpClient,
     targetId: string,
     clipboardHook: ClipboardHookConfig,
+    webmcpBridge: WebMcpBridgeConfig,
+    options: { liteMode: boolean; stealth: boolean; supportsResourceBlocking: boolean },
   ): Promise<string> {
     const { sessionId } = await cdp.send<{ sessionId: string }>('Target.attachToTarget', {
       targetId,
@@ -188,6 +307,9 @@ export class BrowserManager {
     await cdp.send('DOM.enable', {}, sessionId);
     await cdp.send('Accessibility.enable', {}, sessionId);
     await cdp.send('Network.enable', {}, sessionId).catch(() => {});
+    if (options.supportsResourceBlocking && options.liteMode) {
+      await this.setLiteBlockingForSession(cdp, sessionId, true);
+    }
     await cdp
       .send(
         'Target.setAutoAttach',
@@ -195,25 +317,47 @@ export class BrowserManager {
         sessionId,
       )
       .catch(() => {});
+    if (options.stealth) {
+      await cdp
+        .send(
+          'Page.addScriptToEvaluateOnNewDocument',
+          { source: createStealthInitScript() },
+          sessionId,
+        )
+        .catch(() => {});
+    }
     await cdp.send(
       'Page.addScriptToEvaluateOnNewDocument',
       { source: clipboardHook.scriptSource },
       sessionId,
     );
+    await cdp
+      .send(
+        'Page.addScriptToEvaluateOnNewDocument',
+        { source: webmcpBridge.scriptSource },
+        sessionId,
+      )
+      .catch(() => {});
 
     // Intercept Document navigations & redirects to enforce policy.yaml even on 302/JS redirects
-    await cdp.send(
-      'Fetch.enable',
-      {
-        patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
-      },
-      sessionId,
-    );
+    await cdp
+      .send(
+        'Fetch.enable',
+        {
+          patterns: [{ resourceType: 'Document', requestStage: 'Request' }],
+        },
+        sessionId,
+      )
+      .catch(() => {});
 
     return sessionId;
   }
 
-  private async ensureSession(profileName: string): Promise<ProfileSession> {
+  private async ensureSession(
+    profileName: string,
+    enginePref?: BrowserEnginePreference,
+    requiresAuth = true,
+  ): Promise<ProfileSession> {
     const existing = this.sessions.get(profileName);
     if (existing && existing.cdp.isOpen()) {
       return existing;
@@ -222,22 +366,46 @@ export class BrowserManager {
       this.sessions.delete(profileName);
     }
 
-    const launched = await launchIsolatedBrowser({
-      paths: this.paths,
-      config: this.config,
-      profileName,
+    const lpDetected = this.lightpandaAdapter.detect(this.paths, this.config);
+    const chosenEngine = resolveDesiredEngine({
+      requested: enginePref,
+      configEngine: this.config.browser.engine,
+      requiresAuth,
+      lightpandaAvailable: lpDetected.available,
     });
+    const adapter =
+      chosenEngine === 'lightpanda' ? this.lightpandaAdapter : this.chromiumAdapter;
+
+    let launched: LaunchedEngineInstance;
+    const cdp = new CdpClient();
+    try {
+      launched = await adapter.launch({
+        paths: this.paths,
+        config: this.config,
+        profileName,
+      });
+      await adapter.connect(cdp, launched);
+    } catch (err) {
+      if (chosenEngine === 'lightpanda') {
+        // Automatic fallback to hardened Chromium if Lightpanda fails to launch/connect
+        launched = await this.chromiumAdapter.launch({
+          paths: this.paths,
+          config: this.config,
+          profileName,
+        });
+        await this.chromiumAdapter.connect(cdp, launched);
+      } else {
+        throw err;
+      }
+    }
 
     const downloadsDir = path.join(this.paths.downloadsDir, profileName);
     fs.mkdirSync(downloadsDir, { recursive: true, mode: 0o700 });
 
-    const cdp = new CdpClient();
-    if (launched.transport === 'pipe' && launched.pipeWrite && launched.pipeRead) {
-      await cdp.connectPipe(launched.pipeWrite, launched.pipeRead);
-    } else {
-      await cdp.connect(launched.wsUrl);
-    }
     const clipboardHook = createClipboardHook();
+    const webmcpBridge = createWebMcpBridge();
+    const liteMode = this.config.browser.ai_lite_mode !== false;
+    const stealth = this.config.browser.stealth !== false;
 
     await cdp
       .send('Browser.setDownloadBehavior', {
@@ -268,7 +436,7 @@ export class BrowserManager {
       }
     });
 
-    await cdp.send('Target.setDiscoverTargets', { discover: true });
+    await cdp.send('Target.setDiscoverTargets', { discover: true }).catch(() => {});
 
     const targetsRes = await cdp.send<{
       targetInfos: Array<{ targetId: string; type: string; url: string }>;
@@ -281,16 +449,29 @@ export class BrowserManager {
       pageTarget = { targetId: created.targetId, type: 'page', url: 'about:blank' };
     }
 
-    const activeSessionId = await this.attachAndHardenTarget(cdp, pageTarget.targetId, clipboardHook);
+    const activeSessionId = await this.attachAndHardenTarget(
+      cdp,
+      pageTarget.targetId,
+      clipboardHook,
+      webmcpBridge,
+      {
+        liteMode,
+        stealth,
+        supportsResourceBlocking: launched.supportsResourceBlocking,
+      },
+    );
     const attachedTargets = new Map<string, string>([[pageTarget.targetId, activeSessionId]]);
 
     const session: ProfileSession = {
       launched,
       cdp,
       clipboardHook,
+      webmcpBridge,
+      liteMode,
       activeTargetId: pageTarget.targetId,
       activeSessionId,
       attachedTargets,
+      claimedTargets: new Set(),
       iframeSessions: new Map(),
       networkLog: [],
       networkIndex: new Map(),
@@ -322,18 +503,21 @@ export class BrowserManager {
       }
     });
 
-    // Capture redacted network activity ring buffer
-    cdp.on('Network.requestWillBeSent', (params) => {
+    // Capture redacted network activity ring buffer + zero-plaintext Distill XHR/Fetch telemetry
+    cdp.on('Network.requestWillBeSent', (params, eventSessionId) => {
       const requestId = String(params.requestId ?? '');
-      const req = params.request as { url?: string; method?: string } | undefined;
+      const req = params.request as
+        | { url?: string; method?: string; headers?: Record<string, string>; postData?: string }
+        | undefined;
       if (!requestId || !req?.url) return;
       if (req.url.startsWith('data:')) return;
       const safeUrl = redactUrl(req.url, this.config.host_bridge.strip_query_params);
+      const resourceType = String(params.type ?? 'Other');
       const entry: NetworkLogEntry = {
         requestId,
         method: req.method ?? 'GET',
         url: safeUrl,
-        resourceType: String(params.type ?? 'Other'),
+        resourceType,
         startedAt: new Date().toISOString(),
         _startMs: Date.now(),
       };
@@ -343,9 +527,57 @@ export class BrowserManager {
         const dropped = session.networkLog.shift();
         if (dropped) session.networkIndex.delete(dropped.requestId);
       }
+
+      // If a TabLease on this CDP session is actively recording for Web-to-API distillation, capture schema ONLY (zero plaintext secrets!)
+      if (eventSessionId && (resourceType === 'XHR' || resourceType === 'Fetch')) {
+        const lease = this.findLeaseByCdpSession(eventSessionId);
+        if (lease?.distill?.active) {
+          try {
+            const parsed = new URL(req.url);
+            const hdrs = req.headers ?? {};
+            let authStyle: 'bearer' | 'header' | 'none' = 'none';
+            let authHeaderName: string | undefined;
+            for (const [hk, hv] of Object.entries(hdrs)) {
+              const lk = hk.toLowerCase();
+              if (lk === 'authorization' && /^bearer\s+/i.test(String(hv))) {
+                authStyle = 'bearer';
+                break;
+              }
+              if (lk === 'x-api-key' || lk === 'api-key' || lk === 'x-auth-token') {
+                authStyle = 'header';
+                authHeaderName = hk;
+              }
+            }
+            let requestBodyKeys: string[] = [];
+            if (req.postData) {
+              try {
+                const parsedBody = JSON.parse(req.postData) as unknown;
+                if (parsedBody && typeof parsedBody === 'object' && !Array.isArray(parsedBody)) {
+                  requestBodyKeys = Object.keys(parsedBody as Record<string, unknown>);
+                }
+              } catch {
+                // non-JSON body
+              }
+            }
+            lease.distill.pendingReq.set(requestId, {
+              method: (req.method ?? 'GET').toUpperCase(),
+              url: safeUrl,
+              origin: parsed.origin,
+              pathname: parsed.pathname,
+              queryKeys: Array.from(new Set(Array.from(parsed.searchParams.keys()))),
+              requestBodyKeys,
+              authStyle,
+              authHeaderName,
+              ts: new Date().toISOString(),
+            });
+          } catch {
+            // ignore invalid url
+          }
+        }
+      }
     });
 
-    cdp.on('Network.responseReceived', (params) => {
+    cdp.on('Network.responseReceived', (params, eventSessionId) => {
       const requestId = String(params.requestId ?? '');
       const resp = params.response as
         | { status?: number; statusText?: string; mimeType?: string }
@@ -356,6 +588,30 @@ export class BrowserManager {
         entry.statusText = resp.statusText;
         entry.mimeType = resp.mimeType;
         entry.durationMs = Math.max(0, Date.now() - entry._startMs);
+      }
+
+      if (eventSessionId && resp) {
+        const lease = this.findLeaseByCdpSession(eventSessionId);
+        const pending = lease?.distill?.active ? lease.distill.pendingReq.get(requestId) : undefined;
+        if (lease?.distill && pending) {
+          lease.distill.pendingReq.delete(requestId);
+          lease.distill.exchanges.push({
+            method: pending.method ?? 'GET',
+            url: pending.url ?? '',
+            origin: pending.origin ?? '',
+            pathname: pending.pathname ?? '/',
+            queryKeys: pending.queryKeys ?? [],
+            requestBodyKeys: pending.requestBodyKeys ?? [],
+            authStyle: pending.authStyle ?? 'none',
+            authHeaderName: pending.authHeaderName,
+            status: resp.status ?? 0,
+            mimeType: resp.mimeType,
+            ts: pending.ts ?? new Date().toISOString(),
+          });
+          if (lease.distill.exchanges.length > 100) {
+            lease.distill.exchanges.shift();
+          }
+        }
       }
     });
 
@@ -372,8 +628,17 @@ export class BrowserManager {
     // Silently attach to newly opened popup windows (e.g. OAuth popups) without activating them
     cdp.on('Target.targetCreated', (params) => {
       const info = params.targetInfo as { targetId?: string; type?: string } | undefined;
-      if (info?.type === 'page' && info.targetId && !session.attachedTargets.has(info.targetId)) {
-        void this.attachAndHardenTarget(cdp, info.targetId, clipboardHook)
+      if (
+        info?.type === 'page' &&
+        info.targetId &&
+        !session.attachedTargets.has(info.targetId) &&
+        !session.claimedTargets.has(info.targetId)
+      ) {
+        void this.attachAndHardenTarget(cdp, info.targetId, clipboardHook, webmcpBridge, {
+          liteMode,
+          stealth,
+          supportsResourceBlocking: launched.supportsResourceBlocking,
+        })
           .then((sid) => {
             session.attachedTargets.set(info.targetId!, sid);
           })
@@ -384,7 +649,14 @@ export class BrowserManager {
     cdp.on('Target.targetDestroyed', (params) => {
       const tid = String(params.targetId ?? '');
       session.attachedTargets.delete(tid);
+      session.claimedTargets.delete(tid);
       session.iframeSessions.delete(tid);
+      for (const [lid, lease] of this.leases.entries()) {
+        if (lease.targetId === tid) {
+          if (lease.ttlTimer) clearTimeout(lease.ttlTimer);
+          this.leases.delete(lid);
+        }
+      }
       if (session.activeTargetId === tid) {
         const fallback = session.attachedTargets.entries().next().value as [string, string] | undefined;
         if (fallback) {
@@ -396,6 +668,12 @@ export class BrowserManager {
 
     cdp.on('__close__', () => {
       if (session.idleTimer) clearTimeout(session.idleTimer);
+      for (const [lid, lease] of this.leases.entries()) {
+        if (lease.profileName === profileName) {
+          if (lease.ttlTimer) clearTimeout(lease.ttlTimer);
+          this.leases.delete(lid);
+        }
+      }
       this.sessions.delete(profileName);
     });
 
@@ -487,6 +765,11 @@ export class BrowserManager {
     session: ProfileSession,
   ): Promise<SnapshotData & { autoFocused?: boolean }> {
     const snapId = `s${++session.snapCounter}`;
+    const webmcpTools = await discoverWebMcpTools(
+      session.cdp,
+      session.activeSessionId,
+      session.webmcpBridge.channelKey,
+    );
     const snap = await captureProtectedSnapshot({
       cdp: session.cdp,
       sessionId: session.activeSessionId,
@@ -495,6 +778,7 @@ export class BrowserManager {
       stripQueryParams: this.config.host_bridge.strip_query_params,
       extraFrameSessions: Array.from(session.iframeSessions.values()),
       urlPolicyOptions: this.getUrlPolicyOptions(),
+      webmcpTools,
     });
     session.lastSnapshot = snap;
 
@@ -947,7 +1231,11 @@ export class BrowserManager {
     });
   }
 
-  private async getLiveFrameUrlLocked(session: ProfileSession, entry: SnapshotRefEntry): Promise<string> {
+  private async getLiveFrameUrlLocked(
+    session: ProfileSession,
+    entry: SnapshotRefEntry,
+    fallbackUrl?: string,
+  ): Promise<string> {
     const targetSessionId = entry.sessionId || session.activeSessionId;
     interface FrameTreeNode {
       frame?: { id?: string; url?: string };
@@ -981,9 +1269,9 @@ export class BrowserManager {
         return ft.frameTree.frame.url;
       }
     } catch {
-      // fall through to lastSnapshot.rawUrl
+      // fall through to fallbackUrl or lastSnapshot.rawUrl
     }
-    return session.lastSnapshot!.rawUrl;
+    return fallbackUrl ?? session.lastSnapshot!.rawUrl;
   }
 
   private assertDomainBoundFillLocked(
@@ -1462,7 +1750,17 @@ export class BrowserManager {
     return this.enqueue(profileName, async (session) => {
       let sid = session.attachedTargets.get(targetId);
       if (!sid) {
-        sid = await this.attachAndHardenTarget(session.cdp, targetId, session.clipboardHook);
+        sid = await this.attachAndHardenTarget(
+          session.cdp,
+          targetId,
+          session.clipboardHook,
+          session.webmcpBridge,
+          {
+            liteMode: session.liteMode,
+            stealth: Boolean(this.config.browser.stealth ?? true),
+            supportsResourceBlocking: session.launched.supportsResourceBlocking,
+          },
+        );
         session.attachedTargets.set(targetId, sid);
       }
       session.activeTargetId = targetId;
@@ -1719,9 +2017,1247 @@ export class BrowserManager {
     };
   }
 
+  // =========================================================================
+  // v1.0.0 AI-Native Runtime: Per-Tab Session Leases, Declarative Plan Exec,
+  // Snapshot Diff, Markdown Reader, WebMCP Bridge & Web-to-API Distiller
+  // =========================================================================
+
+  private findLeaseByCdpSession(cdpSessionId: string): TabLease | undefined {
+    for (const lease of this.leases.values()) {
+      if (lease.cdpSessionId === cdpSessionId) return lease;
+    }
+    return undefined;
+  }
+
+  private toLeaseInfo(lease: TabLease): SessionLeaseInfo {
+    return {
+      leaseId: lease.leaseId,
+      ownerAgentId: lease.ownerAgentId,
+      profile: lease.profileName,
+      accountId: lease.accountId,
+      engine: lease.engine,
+      targetId: lease.targetId,
+      url: lease.lastSnapshot?.url ?? 'about:blank',
+      title: lease.lastSnapshot?.title ?? '',
+      snapId: lease.lastSnapshot?.snapId,
+      distillActive: Boolean(lease.distill?.active),
+      watchActive: Boolean(lease.watchServer),
+      createdAt: lease.createdAt,
+      expiresAt: new Date(lease.expiresAtMs).toISOString(),
+    };
+  }
+
+  getLeaseInfo(leaseId: string): SessionLeaseInfo | null {
+    const lease = this.leases.get(leaseId);
+    return lease ? this.toLeaseInfo(lease) : null;
+  }
+
+  listLeases(ownerAgentId?: string): SessionLeaseInfo[] {
+    const out: SessionLeaseInfo[] = [];
+    for (const lease of this.leases.values()) {
+      if (ownerAgentId && lease.ownerAgentId !== ownerAgentId) continue;
+      out.push(this.toLeaseInfo(lease));
+    }
+    return out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  private requireOwnedLease(leaseId: string, callerAgentId: string, allowAdmin = false): TabLease {
+    const lease = this.leases.get(leaseId);
+    if (!lease) {
+      throw new Error(`Session lease "${leaseId}" not found or expired. Open a new session with "kuroko session open".`);
+    }
+    if (!allowAdmin && lease.ownerAgentId !== callerAgentId) {
+      throw new PolicyBlockedError(
+        `Session lease "${leaseId}" is owned by agent "${lease.ownerAgentId}" (caller "${callerAgentId}" cannot access another agent's tab lease).`,
+      );
+    }
+    return lease;
+  }
+
+  private enqueueLease<T>(
+    lease: TabLease,
+    task: (session: ProfileSession, lease: TabLease) => Promise<T>,
+  ): Promise<T> {
+    const prev = lease.queue;
+    let release!: () => void;
+    const next = new Promise<void>((r) => {
+      release = r;
+    });
+    lease.queue = next;
+
+    return (async (): Promise<T> => {
+      await prev;
+      try {
+        const session = this.sessions.get(lease.profileName);
+        if (!session || !session.cdp.isOpen()) {
+          this.leases.delete(lease.leaseId);
+          throw new Error(`Underlying browser for lease "${lease.leaseId}" is no longer running.`);
+        }
+        this.touchSession(lease.profileName, session);
+        return await task(session, lease);
+      } finally {
+        release();
+      }
+    })();
+  }
+
+  private async navigateTabLocked(
+    session: ProfileSession,
+    cdpSessionId: string,
+    url: string,
+  ): Promise<{ blocked?: string }> {
+    const decision = evaluateUrlPolicy(url, this.policy, this.getUrlPolicyOptions());
+    if (!decision.allowed) {
+      return { blocked: decision.blockedReason ?? 'Blocked by policy.yaml' };
+    }
+
+    const loadWait = new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 8_000);
+      const unsub = session.cdp.on('Page.loadEventFired', (_params, sid) => {
+        if (sid === cdpSessionId) {
+          clearTimeout(timer);
+          unsub();
+          resolve();
+        }
+      });
+    });
+
+    const navRes = await session.cdp.send<{ frameId?: string; errorText?: string }>(
+      'Page.navigate',
+      { url },
+      cdpSessionId,
+    );
+    if (navRes.errorText) {
+      if (navRes.errorText.includes('ERR_BLOCKED_BY_CLIENT')) {
+        return { blocked: 'Navigation or redirect was blocked by policy.yaml' };
+      }
+      throw new Error(`Navigation failed: ${navRes.errorText}`);
+    }
+    await loadWait;
+    await new Promise((r) => setTimeout(r, 220));
+    return {};
+  }
+
+  private async takeLeaseSnapshotLocked(
+    session: ProfileSession,
+    lease: TabLease,
+  ): Promise<SnapshotData> {
+    const snapId = `${lease.leaseId.slice(0, 9)}_s${++lease.snapCounter}`;
+    const webmcpTools = await discoverWebMcpTools(
+      session.cdp,
+      lease.cdpSessionId,
+      session.webmcpBridge.channelKey,
+    );
+    const snap = await captureProtectedSnapshot({
+      cdp: session.cdp,
+      sessionId: lease.cdpSessionId,
+      snapId,
+      policy: this.policy,
+      stripQueryParams: this.config.host_bridge.strip_query_params,
+      extraFrameSessions: Array.from(session.iframeSessions.values()),
+      urlPolicyOptions: this.getUrlPolicyOptions(),
+      webmcpTools,
+    });
+    lease.lastSnapshot = snap;
+    return snap;
+  }
+
+  private resolveLeaseRefEntry(
+    lease: TabLease,
+    ref: string,
+    opts?: { snapId?: string; expect?: string },
+  ): SnapshotRefEntry {
+    const snap = lease.lastSnapshot;
+    if (!snap) {
+      throw new Error(`No snapshot exists for session "${lease.leaseId}". Run "kuroko session snap ${lease.leaseId}" first.`);
+    }
+    if (opts?.snapId && opts.snapId !== snap.snapId) {
+      throw new Error(
+        `Snapshot drifted for "${lease.leaseId}": expected ${opts.snapId}, current is ${snap.snapId}. Re-snapshot before acting.`,
+      );
+    }
+    const cleanRef = ref.startsWith('@') ? ref : `@${ref}`;
+    const entry = snap.refs.get(cleanRef);
+    if (!entry) {
+      throw new Error(
+        `Element ref "${cleanRef}" not found in session "${lease.leaseId}" snapshot ${snap.snapId}.`,
+      );
+    }
+    if (opts?.expect) {
+      const needle = opts.expect.toLowerCase();
+      const hay = `${entry.role} ${entry.redactedName}`.toLowerCase();
+      if (!hay.includes(needle)) {
+        throw new Error(
+          `Element assertion failed for ${cleanRef}: expected text matching "${opts.expect}", got [${entry.role}] "${entry.redactedName}".`,
+        );
+      }
+    }
+    return entry;
+  }
+
+  async openLease(options: OpenLeaseOptions): Promise<{
+    lease: SessionLeaseInfo;
+    snap: SnapshotData;
+    blockedReason?: string;
+  }> {
+    const { agentId, profileName, accountId, engine, url, maxConcurrentForAgent = 6 } = options;
+
+    // Enforce per-agent concurrency cap
+    let agentCount = 0;
+    for (const l of this.leases.values()) {
+      if (l.ownerAgentId === agentId) agentCount++;
+    }
+    if (agentCount >= maxConcurrentForAgent) {
+      throw new PolicyBlockedError(
+        `Agent "${agentId}" reached maxConcurrentSessions (${maxConcurrentForAgent}). Close an existing session lease first.`,
+      );
+    }
+
+    if (url) {
+      const preCheck = evaluateUrlPolicy(url, this.policy, this.getUrlPolicyOptions());
+      if (!preCheck.allowed) {
+        throw new PolicyBlockedError(preCheck.blockedReason ?? 'Blocked by policy.yaml');
+      }
+    }
+
+    const requiresAuth = Boolean(accountId) || profileName.startsWith('acct-');
+    const session = await this.ensureSession(profileName, engine, requiresAuth);
+    this.touchSession(profileName, session);
+
+    // Claim the initial blank target if nobody owns it yet; otherwise spawn a brand-new isolated Tab!
+    let targetId: string;
+    let cdpSessionId: string;
+    const initialUnused =
+      !session.claimedTargets.has(session.activeTargetId) &&
+      !session.lastSnapshot &&
+      session.attachedTargets.has(session.activeTargetId);
+
+    if (initialUnused) {
+      targetId = session.activeTargetId;
+      cdpSessionId = session.activeSessionId;
+      session.claimedTargets.add(targetId);
+    } else {
+      const created = await session.cdp.send<{ targetId: string }>('Target.createTarget', {
+        url: 'about:blank',
+      });
+      targetId = created.targetId;
+      session.claimedTargets.add(targetId);
+      const existingSid = session.attachedTargets.get(targetId);
+      if (existingSid) {
+        cdpSessionId = existingSid;
+      } else {
+        cdpSessionId = await this.attachAndHardenTarget(
+          session.cdp,
+          targetId,
+          session.clipboardHook,
+          session.webmcpBridge,
+          {
+            liteMode: session.liteMode,
+            stealth: this.config.browser.stealth !== false,
+            supportsResourceBlocking: session.launched.supportsResourceBlocking,
+          },
+        );
+        session.attachedTargets.set(targetId, cdpSessionId);
+      }
+    }
+
+    const ttlMs = Math.max(
+      30_000,
+      Math.min(4 * 3_600_000, options.ttlMs ?? parseDurationMs(this.config.browser.session_ttl || '30m')),
+    );
+    const leaseId = `sess_${randomBytes(6).toString('hex')}`;
+    const now = Date.now();
+    const lease: TabLease = {
+      leaseId,
+      ownerAgentId: agentId,
+      profileName,
+      accountId,
+      engine: session.launched.engine,
+      targetId,
+      cdpSessionId,
+      snapCounter: 0,
+      createdAt: new Date(now).toISOString(),
+      expiresAtMs: now + ttlMs,
+      queue: Promise.resolve(),
+    };
+
+    lease.ttlTimer = setTimeout(() => {
+      void this.closeLease(leaseId, agentId, true);
+    }, ttlMs);
+    lease.ttlTimer.unref();
+    this.leases.set(leaseId, lease);
+
+    return this.enqueueLease(lease, async (sess, tabLease) => {
+      if (url) {
+        const nav = await this.navigateTabLocked(sess, tabLease.cdpSessionId, url);
+        if (nav.blocked) {
+          await this.closeLease(leaseId, agentId, true);
+          throw new PolicyBlockedError(nav.blocked);
+        }
+      }
+      const snap = await this.takeLeaseSnapshotLocked(sess, tabLease);
+      return {
+        lease: this.toLeaseInfo(tabLease),
+        snap,
+      };
+    });
+  }
+
+  async closeLease(leaseId: string, callerAgentId: string, forceAdmin = false): Promise<boolean> {
+    const lease = this.leases.get(leaseId);
+    if (!lease) return false;
+    if (!forceAdmin && lease.ownerAgentId !== callerAgentId) {
+      throw new PolicyBlockedError(
+        `Session lease "${leaseId}" is owned by "${lease.ownerAgentId}". Cannot close another agent's lease.`,
+      );
+    }
+    if (lease.ttlTimer) clearTimeout(lease.ttlTimer);
+    if (lease.watchServer) {
+      await lease.watchServer.stop().catch(() => {});
+      lease.watchServer = undefined;
+    }
+    this.leases.delete(leaseId);
+
+    const session = this.sessions.get(lease.profileName);
+    if (session && session.cdp.isOpen()) {
+      session.claimedTargets.delete(lease.targetId);
+      // Close dedicated tab if at least one other page target exists so Chrome stays alive cleanly
+      if (session.attachedTargets.size > 1) {
+        await session.cdp.send('Target.closeTarget', { targetId: lease.targetId }).catch(() => {});
+        session.attachedTargets.delete(lease.targetId);
+      } else {
+        await session.cdp.send('Page.navigate', { url: 'about:blank' }, lease.cdpSessionId).catch(() => {});
+      }
+    }
+    return true;
+  }
+
+  async revokeAgentLeases(agentId: string): Promise<number> {
+    const matching = Array.from(this.leases.values()).filter((l) => l.ownerAgentId === agentId);
+    for (const l of matching) {
+      await this.closeLease(l.leaseId, agentId, true).catch(() => {});
+    }
+    return matching.length;
+  }
+
+  async snapshotLease(
+    leaseId: string,
+    callerAgentId: string,
+    opts: { mode?: 'diff' | 'full' | 'compact'; allowAdmin?: boolean } = {},
+  ): Promise<{ lease: SessionLeaseInfo; snap: SnapshotData; diff?: SnapshotDiffResult; text: string }> {
+    const lease = this.requireOwnedLease(leaseId, callerAgentId, opts.allowAdmin);
+    return this.enqueueLease(lease, async (session, tabLease) => {
+      const prev = tabLease.lastSnapshot;
+      const next = await this.takeLeaseSnapshotLocked(session, tabLease);
+      const mode = opts.mode ?? 'diff';
+      if (mode === 'full') {
+        return { lease: this.toLeaseInfo(tabLease), snap: next, text: next.content };
+      }
+      if (mode === 'compact') {
+        return { lease: this.toLeaseInfo(tabLease), snap: next, text: formatCompactSnapshot(next) };
+      }
+      const diff = computeSnapshotDiff(prev, next, { compact: false });
+      return { lease: this.toLeaseInfo(tabLease), snap: next, diff, text: diff.text };
+    });
+  }
+
+  async readLease(
+    leaseId: string,
+    callerAgentId: string,
+    opts: { format?: 'markdown' | 'snapshot'; allowAdmin?: boolean } = {},
+  ): Promise<{
+    lease: SessionLeaseInfo;
+    url: string;
+    title: string;
+    format: 'markdown' | 'snapshot';
+    content: string;
+    redactedCount: number;
+    snapId?: string;
+  }> {
+    const lease = this.requireOwnedLease(leaseId, callerAgentId, opts.allowAdmin);
+    return this.enqueueLease(lease, async (session, tabLease) => {
+      const fmt = opts.format ?? 'markdown';
+      if (fmt === 'snapshot') {
+        const snap = await this.takeLeaseSnapshotLocked(session, tabLease);
+        return {
+          lease: this.toLeaseInfo(tabLease),
+          url: snap.url,
+          title: snap.title,
+          format: 'snapshot',
+          content: snap.content,
+          redactedCount: snap.redactedCount,
+          snapId: snap.snapId,
+        };
+      }
+      const md = await extractReadableMarkdown({
+        cdp: session.cdp,
+        sessionId: tabLease.cdpSessionId,
+        policy: this.policy,
+        stripQueryParams: this.config.host_bridge.strip_query_params,
+      });
+      return {
+        lease: this.toLeaseInfo(tabLease),
+        url: md.url,
+        title: md.title,
+        format: 'markdown',
+        content: md.markdown,
+        redactedCount: md.redactedCount,
+      };
+    });
+  }
+
+  async quickRead(options: {
+    agentId: string;
+    url: string;
+    profileName: string;
+    accountId?: string;
+    engine?: BrowserEnginePreference;
+    format?: 'markdown' | 'snapshot';
+  }): Promise<{
+    url: string;
+    title: string;
+    engine: EngineKind;
+    format: 'markdown' | 'snapshot';
+    content: string;
+    redactedCount: number;
+  }> {
+    const opened = await this.openLease({
+      agentId: options.agentId,
+      profileName: options.profileName,
+      accountId: options.accountId,
+      engine: options.engine ?? (options.accountId ? 'chromium' : 'auto'),
+      url: options.url,
+      ttlMs: 60_000,
+      maxConcurrentForAgent: 16,
+    });
+    try {
+      const readRes = await this.readLease(opened.lease.leaseId, options.agentId, {
+        format: options.format ?? 'markdown',
+      });
+      return {
+        url: readRes.url,
+        title: readRes.title,
+        engine: opened.lease.engine,
+        format: readRes.format,
+        content: readRes.content,
+        redactedCount: readRes.redactedCount,
+      };
+    } finally {
+      await this.closeLease(opened.lease.leaseId, options.agentId, true).catch(() => {});
+    }
+  }
+
+  async webmcpListLease(
+    leaseId: string,
+    callerAgentId: string,
+    allowAdmin = false,
+  ): Promise<{ lease: SessionLeaseInfo; tools: WebMcpToolDescriptor[] }> {
+    const lease = this.requireOwnedLease(leaseId, callerAgentId, allowAdmin);
+    return this.enqueueLease(lease, async (session, tabLease) => {
+      const tools = await discoverWebMcpTools(
+        session.cdp,
+        tabLease.cdpSessionId,
+        session.webmcpBridge.channelKey,
+      );
+      return { lease: this.toLeaseInfo(tabLease), tools };
+    });
+  }
+
+  async webmcpCallLease(
+    leaseId: string,
+    callerAgentId: string,
+    toolName: string,
+    args: Record<string, unknown>,
+    returnMode: PlanReturnMode = 'diff',
+  ): Promise<{
+    ok: boolean;
+    source?: string;
+    text: string;
+    redactedCount: number;
+    error?: string;
+    snapId: string;
+    delta?: SnapshotDiffResult;
+  }> {
+    const lease = this.requireOwnedLease(leaseId, callerAgentId);
+    return this.enqueueLease(lease, async (session, tabLease) => {
+      const prev = tabLease.lastSnapshot;
+      const callRes = await invokeWebMcpTool({
+        cdp: session.cdp,
+        sessionId: tabLease.cdpSessionId,
+        channelKey: session.webmcpBridge.channelKey,
+        toolName,
+        args,
+        policy: this.policy,
+      });
+      await new Promise((r) => setTimeout(r, 180));
+      const next = await this.takeLeaseSnapshotLocked(session, tabLease);
+      if (tabLease.distill?.active && callRes.ok) {
+        tabLease.distill.recordedSteps.push({ op: 'webmcp', tool: toolName, args });
+      }
+      const delta = returnMode === 'diff' ? computeSnapshotDiff(prev, next) : undefined;
+      return {
+        ...callRes,
+        snapId: next.snapId,
+        delta,
+      };
+    });
+  }
+
+  async distillStartLease(
+    leaseId: string,
+    callerAgentId: string,
+  ): Promise<{ lease: SessionLeaseInfo; startedAt: string }> {
+    const lease = this.requireOwnedLease(leaseId, callerAgentId);
+    return this.enqueueLease(lease, async (_session, tabLease) => {
+      const startedAt = new Date().toISOString();
+      tabLease.distill = {
+        active: true,
+        startedAt,
+        exchanges: [],
+        recordedSteps: [],
+        pendingReq: new Map(),
+      };
+      return { lease: this.toLeaseInfo(tabLease), startedAt };
+    });
+  }
+
+  async distillStopLease(
+    leaseId: string,
+    callerAgentId: string,
+    opts: { name: string; kind: 'api' | 'macro' },
+  ): Promise<{
+    kind: 'api' | 'macro';
+    draft?: DistillDraftMeta;
+    macro?: DistilledMacroDefinition;
+    capturedExchanges: number;
+    recordedSteps: number;
+  }> {
+    const lease = this.requireOwnedLease(leaseId, callerAgentId);
+    return this.enqueueLease(lease, async (_session, tabLease) => {
+      const rec = tabLease.distill;
+      if (!rec || !rec.active) {
+        throw new Error(`Distill recording is not active on session "${leaseId}". Run "kuroko distill start ${leaseId}" first.`);
+      }
+      rec.active = false;
+      const exchanges = [...rec.exchanges];
+      const steps = [...rec.recordedSteps];
+      tabLease.distill = undefined;
+
+      if (opts.kind === 'api') {
+        const synth = synthesizeYamlApiDraft({
+          name: opts.name,
+          exchanges,
+          agentId: callerAgentId,
+        });
+        const draft = this.distillStore.saveApiDraft({
+          name: opts.name,
+          yamlText: synth.yamlText,
+          origin: synth.origin,
+          actionCount: synth.actionCount,
+          agentId: callerAgentId,
+        });
+        return {
+          kind: 'api',
+          draft,
+          capturedExchanges: exchanges.length,
+          recordedSteps: steps.length,
+        };
+      }
+
+      if (steps.length === 0) {
+        throw new Error('No successful exec/webmcp steps were recorded for macro distillation.');
+      }
+      const origin = tabLease.lastSnapshot?.rawUrl
+        ? (() => {
+            try {
+              return new URL(tabLease.lastSnapshot!.rawUrl).origin;
+            } catch {
+              return undefined;
+            }
+          })()
+        : undefined;
+      const macro = this.distillStore.saveMacro({
+        name: opts.name,
+        summary: `Deterministic macro (${steps.length} steps, recorded by ${callerAgentId})`,
+        origin,
+        createdByAgent: callerAgentId,
+        variables: [],
+        steps,
+      });
+      return {
+        kind: 'macro',
+        macro,
+        capturedExchanges: exchanges.length,
+        recordedSteps: steps.length,
+      };
+    });
+  }
+
+  /**
+   * Declarative AI-Native Plan Execution Engine (`kuroko exec <sess_id> --plan '[...]'`).
+   * Executes an ordered batch of steps atomically on the leased Tab, short-circuiting immediately
+   * on policy violation, CAPTCHA/2FA blocker, OAuth consent, or element assertion failure, and
+   * returning a compact semantic Delta / Markdown payload in a single round-trip.
+   */
+  async execPlanOnLease(
+    leaseId: string,
+    callerAgentId: string,
+    steps: ExecPlanStep[],
+    opts: { returnMode?: PlanReturnMode; cwd?: string; snapId?: string } = {},
+  ): Promise<ExecPlanResult> {
+    const lease = this.requireOwnedLease(leaseId, callerAgentId);
+    const returnMode = opts.returnMode ?? 'diff';
+
+    return this.enqueueLease(lease, async (session, tabLease) => {
+      const initialSnap = tabLease.lastSnapshot;
+      const stepResults: ExecStepResult[] = [];
+      let totalRedacted = 0;
+      let latestMarkdown: string | undefined;
+      let expectedSnapId = opts.snapId;
+
+      const finish = async (
+        ok: boolean,
+        status: IpcStatus,
+        failedStepIndex?: number,
+        error?: string,
+      ): Promise<ExecPlanResult> => {
+        const completedCount = stepResults.filter((r) => r.ok).length;
+        const finalSnap =
+          !ok && completedCount === 0 && initialSnap
+            ? initialSnap
+            : await this.takeLeaseSnapshotLocked(session, tabLease);
+        totalRedacted += finalSnap.redactedCount;
+        const effectiveStatus: IpcStatus =
+          ok && finalSnap.status !== 'READY' ? finalSnap.status : status;
+
+        let delta: SnapshotDiffResult | undefined;
+        let markdown = latestMarkdown;
+        if (returnMode === 'diff') {
+          delta = computeSnapshotDiff(initialSnap, finalSnap);
+        } else if (returnMode === 'full') {
+          delta = {
+            mode: 'full',
+            changed: true,
+            fromSnapId: initialSnap?.snapId,
+            toSnapId: finalSnap.snapId,
+            urlChanged: initialSnap?.rawUrl !== finalSnap.rawUrl,
+            titleChanged: initialSnap?.title !== finalSnap.title,
+            addedCount: finalSnap.refs.size,
+            changedCount: 0,
+            removedCount: 0,
+            text: finalSnap.content,
+          };
+        } else if (returnMode === 'markdown' && !markdown) {
+          const md = await extractReadableMarkdown({
+            cdp: session.cdp,
+            sessionId: tabLease.cdpSessionId,
+            policy: this.policy,
+            stripQueryParams: this.config.host_bridge.strip_query_params,
+          });
+          markdown = md.markdown;
+          totalRedacted += md.redactedCount;
+        }
+
+        return {
+          ok,
+          status: effectiveStatus,
+          leaseId: tabLease.leaseId,
+          profile: tabLease.profileName,
+          accountId: tabLease.accountId,
+          engine: tabLease.engine,
+          url: finalSnap.url,
+          title: finalSnap.title,
+          snapId: finalSnap.snapId,
+          completedSteps: stepResults.filter((r) => r.ok).length,
+          totalSteps: steps.length,
+          failedStepIndex,
+          error,
+          blocker: finalSnap.blocker,
+          oauth: finalSnap.oauthSummary,
+          stepResults,
+          delta,
+          markdown,
+          webmcpTools: finalSnap.webmcpTools,
+          redactedCount: totalRedacted,
+        };
+      };
+
+      const recordMacroStep = (s: ExecPlanStep) => {
+        if (!tabLease.distill?.active) return;
+        // Never persist literal typed secrets into macro files (fill_secret/fill_totp already use vault refs!)
+        tabLease.distill.recordedSteps.push({ ...s });
+      };
+
+      for (let i = 0; i < steps.length; i++) {
+        const step = steps[i]!;
+        try {
+          switch (step.op) {
+            case 'open': {
+              const nav = await this.navigateTabLocked(session, tabLease.cdpSessionId, step.url);
+              if (nav.blocked) {
+                stepResults.push({ index: i, op: 'open', ok: false, summary: 'blocked', error: nav.blocked });
+                return finish(false, 'BLOCKED_BY_POLICY', i, nav.blocked);
+              }
+              const snap = await this.takeLeaseSnapshotLocked(session, tabLease);
+              expectedSnapId = undefined;
+              stepResults.push({ index: i, op: 'open', ok: true, summary: `opened ${snap.url}` });
+              recordMacroStep(step);
+              if (snap.status === 'HUMAN_ACTION_REQUIRED' || snap.status === 'OAUTH_CONSENT') {
+                return finish(true, snap.status);
+              }
+              break;
+            }
+
+            case 'click': {
+              const entry = this.resolveLeaseRefEntry(tabLease, step.ref, {
+                snapId: expectedSnapId,
+                expect: step.expect,
+              });
+              if (step.host && tabLease.lastSnapshot) {
+                const curHost = new URL(tabLease.lastSnapshot.rawUrl).hostname.toLowerCase();
+                const reqHost = step.host.toLowerCase();
+                if (curHost !== reqHost && !curHost.endsWith(`.${reqHost}`)) {
+                  throw new PolicyBlockedError(
+                    `Host guard rejected click: expected "${step.host}", active page is "${curHost}".`,
+                  );
+                }
+              }
+              await this.virtualClickLocked(session, entry);
+              await new Promise((r) => setTimeout(r, 220));
+              const afterClick = await this.takeLeaseSnapshotLocked(session, tabLease);
+              expectedSnapId = undefined;
+              stepResults.push({
+                index: i,
+                op: 'click',
+                ok: true,
+                summary: `clicked ${entry.ref} [${entry.role}] "${entry.redactedName}"`,
+              });
+              recordMacroStep(step);
+              if (afterClick.status === 'HUMAN_ACTION_REQUIRED' || afterClick.status === 'OAUTH_CONSENT') {
+                return finish(true, afterClick.status);
+              }
+              break;
+            }
+
+            case 'type': {
+              const entry = this.resolveLeaseRefEntry(tabLease, step.ref, {
+                snapId: expectedSnapId,
+                expect: step.expect,
+              });
+              await this.setElementValueLocked(session, entry, step.text, step.clear ?? true);
+              stepResults.push({
+                index: i,
+                op: 'type',
+                ok: true,
+                summary: `typed ${step.text.length} chars into ${entry.ref}`,
+              });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'select': {
+              const entry = this.resolveLeaseRefEntry(tabLease, step.ref, { snapId: expectedSnapId });
+              const sid = entry.sessionId || tabLease.cdpSessionId;
+              const resolved = await session.cdp.send<{ object?: { objectId?: string } }>(
+                'DOM.resolveNode',
+                { backendNodeId: entry.backendDOMNodeId },
+                sid,
+              );
+              const objectId = resolved.object?.objectId;
+              if (!objectId) throw new Error(`Could not resolve <select> element ${entry.ref}`);
+              await session.cdp.send(
+                'Runtime.callFunctionOn',
+                {
+                  objectId,
+                  arguments: [{ value: step.value }],
+                  functionDeclaration: `function(target) {
+                    const opts = Array.from(this.options || []);
+                    const hit = opts.find((o) => o.value === target || o.text.trim() === target);
+                    if (!hit) throw new Error('Option not found: ' + target);
+                    this.value = hit.value;
+                    this.dispatchEvent(new Event('change', { bubbles: true }));
+                  }`,
+                },
+                sid,
+              );
+              stepResults.push({
+                index: i,
+                op: 'select',
+                ok: true,
+                summary: `selected "${step.value}" on ${entry.ref}`,
+              });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'press': {
+              await session.cdp.send(
+                'Input.dispatchKeyEvent',
+                { type: 'keyDown', key: step.key },
+                tabLease.cdpSessionId,
+              );
+              await session.cdp.send(
+                'Input.dispatchKeyEvent',
+                { type: 'keyUp', key: step.key },
+                tabLease.cdpSessionId,
+              );
+              stepResults.push({ index: i, op: 'press', ok: true, summary: `pressed ${step.key}` });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'scroll': {
+              const dir = step.direction === 'up' ? 'up' : 'down';
+              const deltaY = dir === 'up' ? -Math.abs(step.amount ?? 600) : Math.abs(step.amount ?? 600);
+              await session.cdp.send(
+                'Input.dispatchMouseEvent',
+                { type: 'mouseWheel', x: 640, y: 450, deltaX: 0, deltaY },
+                tabLease.cdpSessionId,
+              );
+              stepResults.push({ index: i, op: 'scroll', ok: true, summary: `scrolled ${dir} ${Math.abs(deltaY)}px` });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'wait': {
+              if (!step.text) {
+                const ms = Math.max(0, Math.min(30_000, step.ms ?? 500));
+                await new Promise((r) => setTimeout(r, ms));
+                stepResults.push({ index: i, op: 'wait', ok: true, summary: `waited ${ms}ms` });
+              } else {
+                const deadline = Date.now() + Math.max(500, Math.min(30_000, step.timeoutMs ?? 10_000));
+                const needle = step.text.toLowerCase();
+                let matched = false;
+                while (Date.now() < deadline) {
+                  const s = await this.takeLeaseSnapshotLocked(session, tabLease);
+                  if (s.content.toLowerCase().includes(needle)) {
+                    matched = true;
+                    break;
+                  }
+                  await new Promise((r) => setTimeout(r, 250));
+                }
+                if (!matched) {
+                  throw new Error(`Timed out waiting for text "${step.text}"`);
+                }
+                expectedSnapId = undefined;
+                stepResults.push({ index: i, op: 'wait', ok: true, summary: `matched "${step.text}"` });
+              }
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'fill_secret': {
+              const entry = this.resolveLeaseRefEntry(tabLease, step.ref, {
+                snapId: expectedSnapId,
+                expect: step.expect,
+              });
+              const liveUrl = await this.getLiveFrameUrlLocked(session, entry, tabLease.lastSnapshot!.rawUrl);
+              const liveParsed = new URL(liveUrl);
+              const defaultPageSite = liveParsed.port ? liveParsed.host : liveParsed.hostname;
+              const vaultKey =
+                step.key ?? siteCredentialKey(step.site || defaultPageSite, step.field || 'password');
+              const metaList = await this.vault.listMeta();
+              const existingMeta = metaList.find((m) => m.key === vaultKey);
+              let secret = await this.vault.getSecretInternal(vaultKey);
+              let created = false;
+              if (!secret) {
+                if (!step.createIfMissing) {
+                  throw new Error(`Secret "${vaultKey}" not found in vault.`);
+                }
+                const bindSite = step.site || defaultPageSite;
+                this.assertDomainBoundFillLocked(
+                  liveUrl,
+                  tabLease.lastSnapshot!.rawUrl,
+                  bindSite,
+                  step.site,
+                  vaultKey,
+                );
+                await this.vault.generateAndStoreSecret(vaultKey, {
+                  site: bindSite,
+                  field: step.field ?? 'password',
+                });
+                secret = await this.vault.getSecretInternal(vaultKey);
+                created = true;
+              } else {
+                this.assertDomainBoundFillLocked(
+                  liveUrl,
+                  tabLease.lastSnapshot!.rawUrl,
+                  existingMeta?.site,
+                  step.site,
+                  vaultKey,
+                );
+              }
+              if (!secret) throw new Error(`Failed to resolve secret "${vaultKey}" from vault.`);
+              await this.setElementValueLocked(session, entry, secret, true);
+              stepResults.push({
+                index: i,
+                op: 'fill_secret',
+                ok: true,
+                summary: `blind-filled vault://${vaultKey} (${summarizeSecretMask(secret)})${created ? ' [generated]' : ''}`,
+                data: { vaultKey, created, mask: summarizeSecretMask(secret) },
+              });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'fill_totp': {
+              const entry = this.resolveLeaseRefEntry(tabLease, step.ref, {
+                snapId: expectedSnapId,
+                expect: step.expect,
+              });
+              const liveUrl = await this.getLiveFrameUrlLocked(session, entry, tabLease.lastSnapshot!.rawUrl);
+              const liveParsed = new URL(liveUrl);
+              const defaultPageSite = liveParsed.port ? liveParsed.host : liveParsed.hostname;
+              const vaultKey = step.key ?? siteCredentialKey(step.site || defaultPageSite, 'totp');
+              const metaList = await this.vault.listMeta();
+              const existingMeta = metaList.find((m) => m.key === vaultKey);
+              const rawSeed = await this.vault.getSecretInternal(vaultKey);
+              if (!rawSeed) throw new Error(`TOTP seed "${vaultKey}" not found in vault.`);
+              this.assertDomainBoundFillLocked(
+                liveUrl,
+                tabLease.lastSnapshot!.rawUrl,
+                existingMeta?.site,
+                step.site,
+                vaultKey,
+              );
+              const { code, digits, remainingSeconds } = generateTotpCode(rawSeed);
+              await this.setElementValueLocked(session, entry, code, true);
+              stepResults.push({
+                index: i,
+                op: 'fill_totp',
+                ok: true,
+                summary: `blind-filled ${digits}-digit TOTP from vault://${vaultKey} (${remainingSeconds}s left)`,
+                data: { vaultKey, digits, remainingSeconds },
+              });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'fill_form': {
+              if (!tabLease.lastSnapshot) {
+                await this.takeLeaseSnapshotLocked(session, tabLease);
+              }
+              const refs = Array.from(tabLease.lastSnapshot!.refs.values());
+              const filledLabels: string[] = [];
+              for (const [labelOrRef, spec] of Object.entries(step.fields ?? {})) {
+                const entry =
+                  tabLease.lastSnapshot!.refs.get(labelOrRef.startsWith('@') ? labelOrRef : `@${labelOrRef}`) ??
+                  refs.find(
+                    (r) =>
+                      (r.role === 'textbox' || r.role === 'searchbox' || r.role === 'combobox') &&
+                      r.redactedName.toLowerCase().includes(labelOrRef.toLowerCase()),
+                  );
+                if (!entry) {
+                  throw new Error(`fill_form could not locate field matching "${labelOrRef}".`);
+                }
+                if (typeof spec === 'string') {
+                  await this.setElementValueLocked(session, entry, spec, true);
+                  filledLabels.push(`${labelOrRef}->${entry.ref}`);
+                } else if (spec.totp) {
+                  const liveUrl = await this.getLiveFrameUrlLocked(session, entry, tabLease.lastSnapshot!.rawUrl);
+                  const liveParsed = new URL(liveUrl);
+                  const defaultSite = liveParsed.port ? liveParsed.host : liveParsed.hostname;
+                  const vKey = spec.vaultKey ?? siteCredentialKey(spec.site || defaultSite, 'totp');
+                  const meta = (await this.vault.listMeta()).find((m) => m.key === vKey);
+                  const rawSeed = await this.vault.getSecretInternal(vKey);
+                  if (!rawSeed) throw new Error(`TOTP seed "${vKey}" not found in vault.`);
+                  this.assertDomainBoundFillLocked(liveUrl, tabLease.lastSnapshot!.rawUrl, meta?.site, spec.site, vKey);
+                  await this.setElementValueLocked(session, entry, generateTotpCode(rawSeed).code, true);
+                  filledLabels.push(`${labelOrRef}->totp(${entry.ref})`);
+                } else {
+                  const liveUrl = await this.getLiveFrameUrlLocked(session, entry, tabLease.lastSnapshot!.rawUrl);
+                  const liveParsed = new URL(liveUrl);
+                  const defaultSite = liveParsed.port ? liveParsed.host : liveParsed.hostname;
+                  const vKey = spec.vaultKey ?? siteCredentialKey(spec.site || defaultSite, spec.field || 'password');
+                  const meta = (await this.vault.listMeta()).find((m) => m.key === vKey);
+                  let secret = await this.vault.getSecretInternal(vKey);
+                  if (!secret && spec.createIfMissing) {
+                    const bindSite = spec.site || defaultSite;
+                    this.assertDomainBoundFillLocked(liveUrl, tabLease.lastSnapshot!.rawUrl, bindSite, spec.site, vKey);
+                    await this.vault.generateAndStoreSecret(vKey, { site: bindSite, field: spec.field ?? 'password' });
+                    secret = await this.vault.getSecretInternal(vKey);
+                  } else {
+                    if (!secret) throw new Error(`Secret "${vKey}" not found in vault.`);
+                    this.assertDomainBoundFillLocked(liveUrl, tabLease.lastSnapshot!.rawUrl, meta?.site, spec.site, vKey);
+                  }
+                  if (!secret) throw new Error(`Secret "${vKey}" unavailable.`);
+                  await this.setElementValueLocked(session, entry, secret, true);
+                  filledLabels.push(`${labelOrRef}->vault(${entry.ref})`);
+                }
+              }
+              if (step.submitRef) {
+                const btn = this.resolveLeaseRefEntry(tabLease, step.submitRef, { expect: step.submitExpect });
+                await this.virtualClickLocked(session, btn);
+                await new Promise((r) => setTimeout(r, 250));
+                await this.takeLeaseSnapshotLocked(session, tabLease);
+                expectedSnapId = undefined;
+              }
+              stepResults.push({
+                index: i,
+                op: 'fill_form',
+                ok: true,
+                summary: `filled [${filledLabels.join(', ')}]${step.submitRef ? ` + clicked ${step.submitRef}` : ''}`,
+              });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'upload': {
+              const resolvedPath = path.resolve(opts.cwd || process.cwd(), step.filePath);
+              const baseName = path.basename(resolvedPath).toLowerCase();
+              if (
+                BLOCKED_UPLOAD_FILENAMES.has(baseName) ||
+                baseName.startsWith('.env.') ||
+                resolvedPath.toLowerCase().includes(`${path.sep}.ssh${path.sep}`)
+              ) {
+                throw new PolicyBlockedError(
+                  `Refusing to upload sensitive file "${baseName}" via plan upload.`,
+                );
+              }
+              if (!fs.existsSync(resolvedPath) || !fs.statSync(resolvedPath).isFile()) {
+                throw new Error(`Upload file not found: ${resolvedPath}`);
+              }
+              const entry = this.resolveLeaseRefEntry(tabLease, step.ref, {
+                snapId: expectedSnapId,
+                expect: step.expect,
+              });
+              await session.cdp.send(
+                'DOM.setFileInputFiles',
+                { backendNodeId: entry.backendDOMNodeId, files: [resolvedPath] },
+                entry.sessionId || tabLease.cdpSessionId,
+              );
+              stepResults.push({
+                index: i,
+                op: 'upload',
+                ok: true,
+                summary: `uploaded ${path.basename(resolvedPath)} to ${entry.ref}`,
+              });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'webmcp': {
+              const res = await invokeWebMcpTool({
+                cdp: session.cdp,
+                sessionId: tabLease.cdpSessionId,
+                channelKey: session.webmcpBridge.channelKey,
+                toolName: step.tool,
+                args: step.args ?? {},
+                policy: this.policy,
+              });
+              if (!res.ok) {
+                throw new Error(res.error ?? `WebMCP tool "${step.tool}" failed`);
+              }
+              totalRedacted += res.redactedCount;
+              await new Promise((r) => setTimeout(r, 180));
+              await this.takeLeaseSnapshotLocked(session, tabLease);
+              expectedSnapId = undefined;
+              stepResults.push({
+                index: i,
+                op: 'webmcp',
+                ok: true,
+                summary: `webmcp ${step.tool} (${res.source}): ${res.text.slice(0, 180)}`,
+                data: { result: res.text, source: res.source },
+              });
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'capture': {
+              if (step.fromRef) {
+                const entry = this.resolveLeaseRefEntry(tabLease, step.fromRef, {
+                  snapId: expectedSnapId,
+                  expect: step.expect,
+                });
+                const sid = entry.sessionId || tabLease.cdpSessionId;
+                const resolved = await session.cdp.send<{ object?: { objectId?: string } }>(
+                  'DOM.resolveNode',
+                  { backendNodeId: entry.backendDOMNodeId },
+                  sid,
+                );
+                const objectId = resolved.object?.objectId;
+                if (!objectId) throw new Error(`Could not resolve DOM node for ${entry.ref}`);
+                const valRes = await session.cdp.send<{ result?: { value?: string } }>(
+                  'Runtime.callFunctionOn',
+                  {
+                    objectId,
+                    returnByValue: true,
+                    functionDeclaration: `function() {
+                      if (typeof this.value === 'string' && this.value.trim().length > 0) return this.value.trim();
+                      return (this.textContent || '').trim();
+                    }`,
+                  },
+                  sid,
+                );
+                const secret = String(valRes.result?.value ?? '').trim();
+                if (!secret) throw new Error(`No non-empty secret found at ${entry.ref}`);
+                const meta = await this.vault.setSecret(step.as, secret, {
+                  site: safeHost(tabLease.lastSnapshot?.rawUrl),
+                  field: 'api_key',
+                });
+                stepResults.push({
+                  index: i,
+                  op: 'capture',
+                  ok: true,
+                  summary: `captured vault://${meta.key} (${meta.mask}) via dom`,
+                  data: { vaultKey: meta.key, mask: meta.mask, length: meta.length },
+                });
+              } else if (step.clickCopyRef) {
+                const entry = this.resolveLeaseRefEntry(tabLease, step.clickCopyRef, {
+                  snapId: expectedSnapId,
+                  expect: step.expect,
+                });
+                const chKey = JSON.stringify(session.clipboardHook.channelKey);
+                const seqBeforeRes = await session.cdp.send<{ result?: { value?: number } }>(
+                  'Runtime.evaluate',
+                  { expression: `window[${chKey}] ? window[${chKey}].seq() : -1`, returnByValue: true },
+                  tabLease.cdpSessionId,
+                );
+                const seqBefore = Number(seqBeforeRes.result?.value ?? -1);
+                if (seqBefore < 0) throw new Error('Clipboard hook inactive on page.');
+                await this.virtualClickLocked(session, entry);
+                const deadline = Date.now() + 4_000;
+                let capturedText = '';
+                while (Date.now() < deadline) {
+                  const pollRes = await session.cdp.send<{ result?: { value?: { text: string } | null } }>(
+                    'Runtime.evaluate',
+                    { expression: `window[${chKey}].consume(${seqBefore})`, returnByValue: true },
+                    tabLease.cdpSessionId,
+                  );
+                  if (pollRes.result?.value?.text) {
+                    capturedText = pollRes.result.value.text.trim();
+                    break;
+                  }
+                  await new Promise((r) => setTimeout(r, 100));
+                }
+                if (!capturedText) throw new Error('No clipboard write intercepted.');
+                const meta = await this.vault.setSecret(step.as, capturedText, {
+                  site: safeHost(tabLease.lastSnapshot?.rawUrl),
+                  field: 'api_key',
+                });
+                stepResults.push({
+                  index: i,
+                  op: 'capture',
+                  ok: true,
+                  summary: `captured vault://${meta.key} (${meta.mask}) via clipboard_hook`,
+                  data: { vaultKey: meta.key, mask: meta.mask, length: meta.length },
+                });
+              } else {
+                throw new Error('capture step requires fromRef or clickCopyRef.');
+              }
+              recordMacroStep(step);
+              break;
+            }
+
+            case 'read': {
+              const md = await extractReadableMarkdown({
+                cdp: session.cdp,
+                sessionId: tabLease.cdpSessionId,
+                policy: this.policy,
+                stripQueryParams: this.config.host_bridge.strip_query_params,
+              });
+              latestMarkdown = md.markdown;
+              totalRedacted += md.redactedCount;
+              stepResults.push({
+                index: i,
+                op: 'read',
+                ok: true,
+                summary: `extracted ${md.markdown.length} chars markdown`,
+              });
+              recordMacroStep(step);
+              break;
+            }
+          }
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const errStatus: IpcStatus = err instanceof PolicyBlockedError ? 'BLOCKED_BY_POLICY' : 'ERROR';
+          stepResults.push({ index: i, op: step.op, ok: false, summary: 'failed', error: msg });
+          return finish(false, errStatus, i, msg);
+        }
+      }
+
+      return finish(true, 'READY');
+    });
+  }
+
+  async startWatchOnLease(
+    leaseId: string,
+    callerAgentId: string,
+    ttlMs?: number,
+    accountHooks?: { accountLabel?: string; onDone?: () => void | Promise<void> },
+    allowAdmin = false,
+  ): Promise<WatchSessionInfo> {
+    const lease = this.requireOwnedLease(leaseId, callerAgentId, allowAdmin);
+    return this.enqueueLease(lease, async (session, tabLease) => {
+      if (!session.launched.supportsWatch) {
+        throw new Error(`Engine "${session.launched.engine}" does not support visual Live Watch.`);
+      }
+      if (tabLease.watchServer) {
+        tabLease.watchServer.updateHooks(accountHooks);
+        return tabLease.watchServer.getInfo();
+      }
+      // Suspend AI Lite resource blocking so images/fonts look crisp during human Watch
+      if (session.liteMode && session.launched.supportsResourceBlocking) {
+        await this.setLiteBlockingForSession(session.cdp, tabLease.cdpSessionId, false);
+      }
+      const watchTtl = ttlMs ?? parseDurationMs(this.config.browser.watch_ttl || '10m');
+      const watchServer = new ScreencastWatchServer({
+        profile: `${tabLease.profileName}:${tabLease.leaseId}`,
+        cdp: session.cdp,
+        getSessionId: () => tabLease.cdpSessionId,
+        stripQueryParams: this.config.host_bridge.strip_query_params,
+        ttlMs: watchTtl,
+        accountLabel: accountHooks?.accountLabel,
+        onDone: accountHooks?.onDone,
+        onStopped: () => {
+          if (tabLease.watchServer === watchServer) {
+            tabLease.watchServer = undefined;
+          }
+          if (session.liteMode && session.launched.supportsResourceBlocking && session.cdp.isOpen()) {
+            void this.setLiteBlockingForSession(session.cdp, tabLease.cdpSessionId, true);
+          }
+        },
+      });
+      tabLease.watchServer = watchServer;
+      return watchServer.start();
+    });
+  }
+
+  async waitHumanOnLease(
+    leaseId: string,
+    callerAgentId: string,
+    opts?: { timeoutMs?: number; pollMs?: number },
+  ): Promise<{ cleared: boolean; status: IpcStatus; url: string; title: string; waitedMs: number }> {
+    this.requireOwnedLease(leaseId, callerAgentId);
+    const start = Date.now();
+    const timeoutMs = Math.max(2_000, Math.min(300_000, opts?.timeoutMs ?? 120_000));
+    const pollMs = Math.max(250, Math.min(5_000, opts?.pollMs ?? 1_000));
+    const deadline = start + timeoutMs;
+
+    let res = await this.snapshotLease(leaseId, callerAgentId, { mode: 'full' });
+    while (res.snap.status === 'HUMAN_ACTION_REQUIRED' && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, pollMs));
+      res = await this.snapshotLease(leaseId, callerAgentId, { mode: 'full' });
+    }
+    return {
+      cleared: res.snap.status !== 'HUMAN_ACTION_REQUIRED',
+      status: res.snap.status,
+      url: res.snap.url,
+      title: res.snap.title,
+      waitedMs: Date.now() - start,
+    };
+  }
+
   async closeProfile(profileName: string): Promise<boolean> {
     const session = this.sessions.get(profileName);
     if (!session) return false;
+    for (const [lid, lease] of this.leases.entries()) {
+      if (lease.profileName === profileName) {
+        if (lease.ttlTimer) clearTimeout(lease.ttlTimer);
+        if (lease.watchServer) await lease.watchServer.stop().catch(() => {});
+        this.leases.delete(lid);
+      }
+    }
     if (session.idleTimer) clearTimeout(session.idleTimer);
     if (session.watchServer) {
       await session.watchServer.stop().catch(() => {});

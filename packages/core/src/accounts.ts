@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { KurokoPaths } from './paths.js';
 
-export type AccountPermissionLevel = 'autonomous' | 'read-only' | 'paused';
+export type AccountPermissionLevel = 'autonomous' | 'require-approval' | 'read-only' | 'paused';
 
 export interface AccountVaultRefs {
   username?: string;
@@ -259,8 +259,15 @@ export class AccountManager {
     const label = (input.label || existing?.label || preset?.label || id).trim();
     const permission: AccountPermissionLevel =
       input.permission ?? existing?.permission ?? 'autonomous';
-    if (permission !== 'autonomous' && permission !== 'read-only' && permission !== 'paused') {
-      throw new Error(`Invalid account permission "${String(permission)}". Expected autonomous | read-only | paused.`);
+    if (
+      permission !== 'autonomous' &&
+      permission !== 'require-approval' &&
+      permission !== 'read-only' &&
+      permission !== 'paused'
+    ) {
+      throw new Error(
+        `Invalid account permission "${String(permission)}". Expected autonomous | require-approval | read-only | paused.`,
+      );
     }
 
     const defaultProfile = `acct-${id}`.slice(0, 48);

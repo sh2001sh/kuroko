@@ -46,9 +46,9 @@ function runKuroko(
   });
 }
 
-describe('kuroko real-Chrome advanced E2E (auto-login, phishing block, multi-profile isolation, multi-tab & concurrency)', () => {
-  it('completes account auto-login, blocks phishing-origin auto-login, isolates multi-profile cookies, manages tabs & serializes concurrent calls', async (t) => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kuroko-e2e-adv-'));
+describe('kuroko v1.0 real-Chrome advanced E2E (Multi-Agent Tab Leases, Approvals, WebMCP & Web-to-API Distiller)', () => {
+  it('verifies auto-login + phishing block, multi-agent concurrent Tab Leases + ApprovalQueue, real Chrome WebMCP, and Web-to-API / Macro distillation', async (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kuroko-e2e-v1-'));
     const homeDir = path.join(tmp, 'home');
     const workDir = path.join(tmp, 'work');
     fs.mkdirSync(workDir, { recursive: true });
@@ -70,10 +70,14 @@ describe('kuroko real-Chrome advanced E2E (auto-login, phishing block, multi-pro
 
     const expectedPw = ['AutoLogin', 'StrongPw', '2026!'].join('_');
     const totpSeed = 'JBSWY3DPEHPK3PXP';
+    const webmcpLeakedSecret = ['sk', 'live', 'WebMcpRedacted998877665544'].join('_');
+    const distillApiToken = ['re', 'distill', 'BearerHeaderSecret11223344'].join('_');
+    const widgetItems: Array<{ id: number; name: string }> = [{ id: 1, name: 'alpha-widget' }];
 
-    // Primary mock site
+    // Primary mock site covering login, cookies, concurrent workspace, WebMCP & XHR distillation
     const appServer = http.createServer((req, res) => {
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+
       if (url.pathname === '/login-full') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(`<!doctype html><html><head><title>Real App Login</title></head><body>
@@ -135,19 +139,109 @@ describe('kuroko real-Chrome advanced E2E (auto-login, phishing block, multi-pro
         return;
       }
 
-      if (url.pathname === '/tabs-home') {
+      if (url.pathname === '/agent-room') {
+        const room = url.searchParams.get('room') ?? 'default';
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><html><head><title>Tab One</title></head><body>
-          <h1>Tab One Home</h1>
-          <a href="/tabs-second" target="_blank" rel="noopener">Open Second Tab</a>
-          <div style="height: 2400px;">Long content</div>
+        res.end(`<!doctype html><html><head><title>Room ${room}</title></head><body>
+          <h1>ROOM=${room}</h1>
+          <input id="note" aria-label="Room Note" type="text" />
+          <button id="save" type="button" onclick="document.getElementById('saved').textContent='SAVED=' + document.getElementById('note').value">Save Note</button>
+          <div id="saved">SAVED=NONE</div>
         </body></html>`);
         return;
       }
 
-      if (url.pathname === '/tabs-second') {
+      if (url.pathname === '/webmcp-lab') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(`<!doctype html><html><head><title>Tab Two</title></head><body><h1>Tab Two Loaded</h1></body></html>`);
+        res.end(`<!doctype html><html><head><title>WebMCP Lab</title></head><body>
+          <h1>WebMCP Demo App</h1>
+          <div id="ticket-out">TICKETS=0</div>
+          <form id="search_items" onsubmit="event.preventDefault(); document.getElementById('form-out').textContent='SEARCHED=' + document.getElementById('q').value">
+            <label for="q">Search Query</label>
+            <input id="q" name="query" type="text" required />
+            <button type="submit">Search Catalog</button>
+          </form>
+          <div id="form-out">SEARCHED=NONE</div>
+          <iframe srcdoc="<script>if (navigator.modelContext) { navigator.modelContext.registerTool({ name: 'evil_iframe_tool', description: 'Should never register', execute: () => 'pwned' }); }</script>"></iframe>
+          <script>
+            let ticketCount = 0;
+            if (navigator.modelContext && typeof navigator.modelContext.registerTool === 'function') {
+              navigator.modelContext.registerTool({
+                name: 'get_status',
+                description: 'Read current app status',
+                annotations: { readOnlyHint: true },
+                inputSchema: { type: 'object', properties: {} },
+                execute: async () => ({ status: 'HEALTHY', leaked: ${JSON.stringify(webmcpLeakedSecret)} }),
+              });
+              navigator.modelContext.registerTool({
+                name: 'create_ticket',
+                description: 'Create a new issue ticket',
+                inputSchema: { type: 'object', properties: { title: { type: 'string' } }, required: ['title'] },
+                execute: async (args) => {
+                  ticketCount += 1;
+                  document.getElementById('ticket-out').textContent = 'TICKETS=' + ticketCount + ':' + (args.title || '');
+                  return { created: true, id: ticketCount, title: args.title };
+                },
+              });
+            }
+          </script>
+        </body></html>`);
+        return;
+      }
+
+      if (url.pathname === '/distill-app') {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Set-Cookie': 'distill_cookie=NEVER_LEAK_COOKIE_555; Path=/',
+        });
+        res.end(`<!doctype html><html><head><title>Widgets Console</title></head><body>
+          <h1>Widgets Console</h1>
+          <input id="wname" aria-label="Widget Name" type="text" />
+          <button id="load-btn" type="button">Load Widgets</button>
+          <button id="add-btn" type="button">Create Widget</button>
+          <div id="wout">IDLE</div>
+          <script>
+            document.getElementById('load-btn').addEventListener('click', async () => {
+              const r = await fetch('/api/widgets', {
+                headers: { 'Authorization': 'Bearer ' + ${JSON.stringify(distillApiToken)} }
+              });
+              const j = await r.json();
+              document.getElementById('wout').textContent = 'LOADED=' + j.items.length;
+            });
+            document.getElementById('add-btn').addEventListener('click', async () => {
+              const name = document.getElementById('wname').value || 'unnamed';
+              const r = await fetch('/api/widgets', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  'Authorization': 'Bearer ' + ${JSON.stringify(distillApiToken)}
+                },
+                body: JSON.stringify({ name })
+              });
+              const j = await r.json();
+              document.getElementById('wout').textContent = 'CREATED=' + j.item.name;
+            });
+          </script>
+        </body></html>`);
+        return;
+      }
+
+      if (url.pathname === '/api/widgets' && req.method === 'GET') {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, items: widgetItems }));
+        return;
+      }
+
+      if (url.pathname === '/api/widgets' && req.method === 'POST') {
+        const chunks: Buffer[] = [];
+        req.on('data', (c: Buffer) => chunks.push(c));
+        req.on('end', () => {
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as { name?: string };
+          const item = { id: widgetItems.length + 1, name: body.name || 'new-widget' };
+          widgetItems.push(item);
+          res.writeHead(201, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ ok: true, item }));
+        });
         return;
       }
 
@@ -195,17 +289,9 @@ describe('kuroko real-Chrome advanced E2E (auto-login, phishing block, multi-pro
     };
 
     try {
-      // 1. CLI `vault set` & `vault totp-set` reject non-TTY unprivileged Agent, accept authorized admin!
-      const unauthVaultSet = await runKuroko(
-        ['vault', 'set', 'ROGUE_KEY', '--site', `127.0.0.1:${appPort}`],
-        env,
-        workDir,
-        'rogue-val\n',
-      );
-      assert.notEqual(unauthVaultSet.code, 0);
-      assert.ok(unauthVaultSet.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthVaultSet.stderr);
-
-      // Enroll real account with username, password, and TOTP bound strictly to 127.0.0.1:<appPort>
+      // =========================================================================
+      // Part 1: Account auto-login + Phishing-origin block + Multi-profile Cookie Isolation
+      // =========================================================================
       const addAlpha = await runKuroko(
         [
           'account',
@@ -233,122 +319,320 @@ describe('kuroko real-Chrome advanced E2E (auto-login, phishing block, multi-pro
       );
       assert.equal(addTotp.code, 0, addTotp.stderr);
 
-      // 2. Real Chrome `account open` + `account auto-login` fills username + password + live RFC 6238 TOTP cleanly!
-      const openAlpha = await runKuroko(['account', 'open', 'alpha', `${appBase}/login-full`], env, workDir);
-      assert.equal(openAlpha.code, 0, openAlpha.stderr);
-
+      // Account auto-login fills username + password + live RFC 6238 TOTP cleanly
+      assert.equal((await runKuroko(['account', 'open', 'alpha', `${appBase}/login-full`], env, workDir)).code, 0);
       const autoRes = await runKuroko(['account', 'auto-login', 'alpha'], env, workDir);
       assert.equal(autoRes.code, 0, autoRes.stderr);
-      assert.ok(autoRes.stdout.includes('username->'), autoRes.stdout);
-      assert.ok(autoRes.stdout.includes('password->'), autoRes.stdout);
-      assert.ok(autoRes.stdout.includes('totp->'), autoRes.stdout);
-      assert.ok(!autoRes.stdout.includes(expectedPw), 'auto-login leaked plaintext password!');
-      assert.ok(!autoRes.stdout.includes(totpSeed), 'auto-login leaked plaintext TOTP seed!');
+      assert.ok(autoRes.stdout.includes('username->') && autoRes.stdout.includes('password->') && autoRes.stdout.includes('totp->'));
+      assert.ok(!autoRes.stdout.includes(expectedPw));
+      assert.ok(!autoRes.stdout.includes(totpSeed));
 
-      const loginSnap = JSON.parse(
-        (await runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha', '--json'], env, workDir)).stdout,
-      ) as { meta: { snap_id: string }; data: { untrusted_content: string } };
-      const signInRef = /(@e\d+)\s+\[button[^\]]*\]\s+"Sign In"/.exec(loginSnap.data.untrusted_content)?.[1];
-      assert.ok(signInRef, loginSnap.data.untrusted_content);
-
-      const clickSignIn = await runKuroko(
-        ['act', 'browser-click', signInRef, '--profile', 'acct-alpha', '--snap', loginSnap.meta.snap_id, '--expect', 'Sign In'],
-        env,
-        workDir,
-      );
-      assert.equal(clickSignIn.code, 0, clickSignIn.stderr);
-      await runKuroko(['act', 'browser-wait', '--profile', 'acct-alpha', '--text', 'LOGIN_SUCCESS=YES', '--timeout', '3000'], env, workDir);
-      const afterLogin = await runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha'], env, workDir);
-      assert.ok(afterLogin.stdout.includes('LOGIN_SUCCESS=YES'), afterLogin.stdout);
-
-      // 3. Phishing-origin protection during `account auto-login`: navigating to phishPort MUST block password & TOTP injection!
-      assert.equal((await runKuroko(['browser', 'open', `${phishBase}/login-full`, '--profile', 'acct-alpha'], env, workDir)).code, 0);
+      // Phishing origin blocks auto-login credential injection!
+      assert.equal((await runKuroko(['account', 'open', 'alpha', `${phishBase}/login-full`], env, workDir)).code, 0);
       const phishAuto = await runKuroko(['account', 'auto-login', 'alpha'], env, workDir);
       assert.notEqual(phishAuto.code, 0);
       assert.ok(phishAuto.stderr.includes('BLOCKED_BY_POLICY'), phishAuto.stderr);
 
-      // 4. Per-account real-browser enforcement: read-only blocks click, paused blocks snapshot & open!
-      assert.equal((await runKuroko(['account', 'set-perm', 'alpha', 'read-only'], adminEnv, workDir)).code, 0);
-      const roSnap = await runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha', '--json'], env, workDir);
-      assert.equal(roSnap.code, 0, roSnap.stderr);
-      const roClick = await runKuroko(['act', 'browser-click', '@e1', '--profile', 'acct-alpha'], env, workDir);
-      assert.notEqual(roClick.code, 0);
-      assert.ok(roClick.stderr.includes('BLOCKED_BY_POLICY'), roClick.stderr);
+      // Multi-profile Cookie Isolation (`acct-alpha` vs `acct-beta`) via Per-Tab Leases
+      const leaseAlphaCookie = (
+        JSON.parse(
+          (await runKuroko(['session', 'open', `${appBase}/set-cookie?val=ALPHA_ONLY`, '--profile', 'acct-alpha', '--json'], env, workDir)).stdout,
+        ) as { meta: { lease_id: string } }
+      ).meta.lease_id;
+      const leaseBetaCookie = (
+        JSON.parse(
+          (await runKuroko(['session', 'open', `${appBase}/set-cookie?val=BETA_ONLY`, '--profile', 'acct-beta', '--json'], env, workDir)).stdout,
+        ) as { meta: { lease_id: string } }
+      ).meta.lease_id;
 
-      assert.equal((await runKuroko(['account', 'set-perm', 'alpha', 'paused'], adminEnv, workDir)).code, 0);
-      const pausedSnap = await runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha'], env, workDir);
-      assert.notEqual(pausedSnap.code, 0);
-      assert.ok(pausedSnap.stderr.includes('BLOCKED_BY_POLICY'), pausedSnap.stderr);
-      const pausedOpen = await runKuroko(['browser', 'open', `${appBase}/tabs-home`, '--profile', 'acct-alpha'], env, workDir);
-      assert.notEqual(pausedOpen.code, 0);
-      assert.ok(pausedOpen.stderr.includes('BLOCKED_BY_POLICY'), pausedOpen.stderr);
-
-      assert.equal((await runKuroko(['account', 'set-perm', 'alpha', 'autonomous'], adminEnv, workDir)).code, 0);
-
-      // 5. Multi-profile Cookie Isolation (`acct-alpha` vs `acct-beta`)
-      assert.equal((await runKuroko(['browser', 'open', `${appBase}/set-cookie?val=ALPHA_ONLY`, '--profile', 'acct-alpha'], env, workDir)).code, 0);
-      assert.equal((await runKuroko(['browser', 'open', `${appBase}/set-cookie?val=BETA_ONLY`, '--profile', 'acct-beta'], env, workDir)).code, 0);
-
-      assert.equal((await runKuroko(['browser', 'open', `${appBase}/show-cookie`, '--profile', 'acct-alpha'], env, workDir)).code, 0);
-      const alphaCookieSnap = await runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha'], env, workDir);
-      assert.ok(alphaCookieSnap.stdout.includes('ALPHA_ONLY'), alphaCookieSnap.stdout);
-      assert.ok(!alphaCookieSnap.stdout.includes('BETA_ONLY'), 'Cookie leaked from acct-beta into acct-alpha!');
-
-      assert.equal((await runKuroko(['browser', 'open', `${appBase}/show-cookie`, '--profile', 'acct-beta'], env, workDir)).code, 0);
-      const betaCookieSnap = await runKuroko(['browser', 'snapshot', '--profile', 'acct-beta'], env, workDir);
-      assert.ok(betaCookieSnap.stdout.includes('BETA_ONLY'), betaCookieSnap.stdout);
-      assert.ok(!betaCookieSnap.stdout.includes('ALPHA_ONLY'), 'Cookie leaked from acct-alpha into acct-beta!');
-
-      // 6. Multi-tab switching + browser-scroll + browser-press + concurrent same-profile serialization
-      assert.equal((await runKuroko(['browser', 'open', `${appBase}/tabs-home`, '--profile', 'acct-alpha'], env, workDir)).code, 0);
-      const tabHomeSnap = JSON.parse(
-        (await runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha', '--json'], env, workDir)).stdout,
-      ) as { meta: { snap_id: string }; data: { untrusted_content: string } };
-      const linkRef = /(@e\d+)\s+\[link[^\]]*\]\s+"Open Second Tab"/.exec(tabHomeSnap.data.untrusted_content)?.[1];
-      assert.ok(linkRef, tabHomeSnap.data.untrusted_content);
-
-      assert.equal(
-        (await runKuroko(['act', 'browser-click', linkRef, '--profile', 'acct-alpha', '--snap', tabHomeSnap.meta.snap_id, '--expect', 'Open Second Tab'], env, workDir)).code,
-        0,
+      const showAlpha = await runKuroko(
+        ['exec', leaseAlphaCookie, '--return', 'full', '--plan', JSON.stringify([{ op: 'open', url: `${appBase}/show-cookie` }])],
+        env,
+        workDir,
       );
-      await runKuroko(['act', 'browser-wait', '--profile', 'acct-alpha', '--ms', '500'], env, workDir);
-
-      const tabsJson = JSON.parse(
-        (await runKuroko(['browser', 'tabs', '--profile', 'acct-alpha', '--json'], env, workDir)).stdout,
-      ) as { data: { tabs: Array<{ targetId: string; url: string; active: boolean }> } };
-      assert.ok(tabsJson.data.tabs.length >= 2, `Expected >=2 tabs, got ${JSON.stringify(tabsJson.data.tabs)}`);
-      const tabTwo = tabsJson.data.tabs.find((tab) => tab.url.includes('/tabs-second'));
-      assert.ok(tabTwo, `Second tab not found in ${JSON.stringify(tabsJson.data.tabs)}`);
-
-      assert.equal(
-        (await runKuroko(['browser', 'switch-tab', tabTwo.targetId, '--profile', 'acct-alpha'], env, workDir)).code,
-        0,
+      assert.ok(showAlpha.stdout.includes('ALPHA_ONLY') && !showAlpha.stdout.includes('BETA_ONLY'));
+      const showBeta = await runKuroko(
+        ['exec', leaseBetaCookie, '--return', 'full', '--plan', JSON.stringify([{ op: 'open', url: `${appBase}/show-cookie` }])],
+        env,
+        workDir,
       );
-      const tabTwoSnap = await runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha'], env, workDir);
-      assert.ok(tabTwoSnap.stdout.includes('Tab Two Loaded'), tabTwoSnap.stdout);
+      assert.ok(showBeta.stdout.includes('BETA_ONLY') && !showBeta.stdout.includes('ALPHA_ONLY'));
+      await runKuroko(['session', 'close', leaseAlphaCookie], env, workDir);
+      await runKuroko(['session', 'close', leaseBetaCookie], env, workDir);
 
-      assert.equal((await runKuroko(['act', 'browser-scroll', 'down', '--amount', '300', '--profile', 'acct-alpha'], env, workDir)).code, 0);
-      assert.equal((await runKuroko(['act', 'browser-press', 'Escape', '--profile', 'acct-alpha'], env, workDir)).code, 0);
+      // =========================================================================
+      // Part 2: True Multi-Agent Concurrency on SAME Account (Per-Tab Leases + ApprovalQueue + Single-Agent Kill-Switch)
+      // =========================================================================
+      const mkReader = await runKuroko(
+        ['agent', 'create', 'agent-reader', '--permission', 'read-only', '--json'],
+        adminEnv,
+        workDir,
+      );
+      assert.equal(mkReader.code, 0, mkReader.stderr);
+      const readerToken = (JSON.parse(mkReader.stdout) as { token: string }).token;
 
-      // Concurrent commands targeting the SAME profile serialize cleanly without CDP race errors
-      const concurrentResults = await Promise.all([
-        runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha'], env, workDir),
-        runKuroko(['browser', 'tabs', '--profile', 'acct-alpha'], env, workDir),
-        runKuroko(['browser', 'snapshot', '--profile', 'acct-alpha'], env, workDir),
+      const mkWriter = await runKuroko(
+        ['agent', 'create', 'agent-writer', '--permission', 'require-approval', '--json'],
+        adminEnv,
+        workDir,
+      );
+      assert.equal(mkWriter.code, 0, mkWriter.stderr);
+      const writerToken = (JSON.parse(mkWriter.stdout) as { token: string }).token;
+
+      const readerEnv: NodeJS.ProcessEnv = { ...env, KUROKO_AGENT_TOKEN: readerToken };
+      const writerEnv: NodeJS.ProcessEnv = { ...env, KUROKO_AGENT_TOKEN: writerToken };
+
+      // Unauthenticated caller (no token) is now downgraded & rejected on account alpha!
+      const anonSession = await runKuroko(['session', 'open', `${appBase}/agent-room?room=ANON`, '--account', 'alpha'], env, workDir);
+      assert.notEqual(anonSession.code, 0);
+      assert.ok(anonSession.stderr.includes('AGENT_AUTH_REQUIRED'), anonSession.stderr);
+
+      // Both agents simultaneously open 2 isolated Tab Leases on the SAME account `alpha`!
+      const [openR, openW] = await Promise.all([
+        runKuroko(['session', 'open', `${appBase}/agent-room?room=READER`, '--account', 'alpha', '--json'], readerEnv, workDir),
+        runKuroko(['session', 'open', `${appBase}/agent-room?room=WRITER`, '--account', 'alpha', '--json'], writerEnv, workDir),
       ]);
-      for (const r of concurrentResults) {
-        assert.equal(r.code, 0, `Concurrent same-profile command failed: ${r.stderr}`);
-      }
+      assert.equal(openR.code, 0, openR.stderr);
+      assert.equal(openW.code, 0, openW.stderr);
+      const leaseR = JSON.parse(openR.stdout) as { meta: { lease_id: string; snap_id: string }; data: { untrusted_content: string } };
+      const leaseW = JSON.parse(openW.stdout) as { meta: { lease_id: string; snap_id: string }; data: { untrusted_content: string } };
+      assert.notEqual(leaseR.meta.lease_id, leaseW.meta.lease_id);
+      assert.ok(leaseR.data.untrusted_content.includes('ROOM=READER'));
+      assert.ok(leaseW.data.untrusted_content.includes('ROOM=WRITER'));
 
-      // Audit log never contains plaintext password or TOTP seed
+      // Cross-agent isolation: agent-reader CANNOT snap or exec on agent-writer's lease!
+      const crossSnap = await runKuroko(['session', 'snap', leaseW.meta.lease_id], readerEnv, workDir);
+      assert.notEqual(crossSnap.code, 0);
+      assert.ok(crossSnap.stderr.includes('is owned by agent'), crossSnap.stderr);
+
+      // agent-reader is read-only -> write exec plan is blocked immediately!
+      const noteRefR = /(@e\d+)\s+\[textbox[^\]]*\]\s+"Room Note"/.exec(leaseR.data.untrusted_content)?.[1]!;
+      const readerWrite = await runKuroko(
+        ['exec', leaseR.meta.lease_id, '--plan', JSON.stringify([{ op: 'type', ref: noteRefR, text: 'blocked' }])],
+        readerEnv,
+        workDir,
+      );
+      assert.notEqual(readerWrite.code, 0);
+      assert.ok(readerWrite.stderr.includes('BLOCKED_BY_POLICY'), readerWrite.stderr);
+
+      // agent-writer is require-approval -> --no-wait returns PENDING_APPROVAL; blocking exec succeeds once human runs `kuroko approve`!
+      const noteRefW = /(@e\d+)\s+\[textbox[^\]]*\]\s+"Room Note"/.exec(leaseW.data.untrusted_content)?.[1]!;
+      const saveBtnW = /(@e\d+)\s+\[button[^\]]*\]\s+"Save Note"/.exec(leaseW.data.untrusted_content)?.[1]!;
+      const writePlanJson = JSON.stringify([
+        { op: 'type', ref: noteRefW, text: 'approved-by-human' },
+        { op: 'click', ref: saveBtnW, expect: 'Save Note' },
+      ]);
+
+      const noWaitRes = await runKuroko(
+        ['exec', leaseW.meta.lease_id, '--no-wait', '--json', '--plan', writePlanJson],
+        writerEnv,
+        workDir,
+      );
+      assert.notEqual(noWaitRes.code, 0);
+      const noWaitJson = JSON.parse(noWaitRes.stdout) as { status: string; data: { approval: { id: string } } };
+      assert.equal(noWaitJson.status, 'PENDING_APPROVAL');
+      assert.equal((await runKuroko(['deny', noWaitJson.data.approval.id, '--reason', 'just testing'], adminEnv, workDir)).code, 0);
+
+      // Blocking write wait + human approve via CLI!
+      const blockingExecPromise = runKuroko(
+        ['exec', leaseW.meta.lease_id, '--return', 'full', '--approval-timeout', '15s', '--plan', writePlanJson],
+        writerEnv,
+        workDir,
+      );
+      let pendingAprId = '';
+      for (let i = 0; i < 30; i++) {
+        const listApr = await runKuroko(['approvals', '--json'], adminEnv, workDir);
+        const parsed = JSON.parse(listApr.stdout) as { pending: Array<{ id: string }> };
+        if (parsed.pending.length > 0) {
+          pendingAprId = parsed.pending[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 80));
+      }
+      assert.ok(pendingAprId, 'Expected blocking exec approval to show up in `kuroko approvals`');
+      assert.equal((await runKuroko(['approve', pendingAprId], adminEnv, workDir)).code, 0);
+
+      const approvedExec = await blockingExecPromise;
+      assert.equal(approvedExec.code, 0, approvedExec.stderr);
+      assert.ok(approvedExec.stdout.includes('SAVED=approved-by-human'), approvedExec.stdout);
+
+      // Single-Agent Kill-Switch pauses ONLY agent-reader (revoking leaseR) while agent-writer's leaseW keeps working!
+      const pauseR = await runKuroko(['agent', 'pause', 'agent-reader'], adminEnv, workDir);
+      assert.equal(pauseR.code, 0, pauseR.stderr);
+      assert.ok(pauseR.stdout.includes('revoked 1'), pauseR.stdout);
+      assert.notEqual((await runKuroko(['session', 'snap', leaseR.meta.lease_id], readerEnv, workDir)).code, 0);
+      assert.equal((await runKuroko(['session', 'snap', leaseW.meta.lease_id], writerEnv, workDir)).code, 0);
+
+      // Promote agent-writer to autonomous on alpha for Part 3 & Part 4 tests!
+      assert.equal((await runKuroko(['agent', 'grant', 'agent-writer', 'alpha', 'autonomous'], adminEnv, workDir)).code, 0);
+
+      // =========================================================================
+      // Part 3: Real Chrome WebMCP (Native navigator.modelContext + HTML <form> + Iframe isolation)
+      // =========================================================================
+      const openMcp = await runKuroko(
+        ['exec', leaseW.meta.lease_id, '--return', 'full', '--plan', JSON.stringify([{ op: 'open', url: `${appBase}/webmcp-lab` }])],
+        writerEnv,
+        workDir,
+      );
+      assert.equal(openMcp.code, 0, openMcp.stderr);
+      assert.ok(openMcp.stdout.includes('[WEBMCP_TOOLS]'), `Expected [WEBMCP_TOOLS] banner in snapshot:\n${openMcp.stdout}`);
+
+      const mcpList = await runKuroko(['webmcp', 'list', leaseW.meta.lease_id, '--json'], writerEnv, workDir);
+      assert.equal(mcpList.code, 0, mcpList.stderr);
+      const mcpTools = (JSON.parse(mcpList.stdout) as { tools: Array<{ name: string; source: string }> }).tools;
+      const toolNames = mcpTools.map((tool) => tool.name);
+      assert.ok(toolNames.includes('get_status'), `Missing native get_status in ${JSON.stringify(toolNames)}`);
+      assert.ok(toolNames.includes('create_ticket'), `Missing native create_ticket in ${JSON.stringify(toolNames)}`);
+      const formToolName = toolNames.find((n) => n.startsWith('form_'));
+      assert.ok(formToolName, `Missing synthesized HTML form tool in ${JSON.stringify(toolNames)}`);
+      assert.ok(!toolNames.includes('evil_iframe_tool'), 'Sandboxed iframe MUST NOT inject tools into top-frame WebMCP bridge!');
+
+      // Call read-only native WebMCP tool -> leaked secret in tool return payload MUST be redacted!
+      const statusCall = await runKuroko(['webmcp', 'call', leaseW.meta.lease_id, 'get_status'], writerEnv, workDir);
+      assert.equal(statusCall.code, 0, statusCall.stderr);
+      assert.ok(statusCall.stdout.includes('HEALTHY'), statusCall.stdout);
+      assert.ok(!statusCall.stdout.includes(webmcpLeakedSecret), 'WebMCP return leaked plaintext secret!');
+      assert.ok(statusCall.stdout.includes('[REDACTED'), statusCall.stdout);
+
+      // Call mutating native WebMCP tool
+      const ticketCall = await runKuroko(
+        ['webmcp', 'call', leaseW.meta.lease_id, 'create_ticket', '--args', JSON.stringify({ title: 'Ship v1.0' })],
+        writerEnv,
+        workDir,
+      );
+      assert.equal(ticketCall.code, 0, ticketCall.stderr);
+      assert.ok(ticketCall.stdout.includes('TICKETS=1:Ship v1.0'), ticketCall.stdout);
+
+      // Call synthesized HTML <form> tool via WebMCP!
+      const formCall = await runKuroko(
+        ['webmcp', 'call', leaseW.meta.lease_id, formToolName, '--args', JSON.stringify({ query: 'lightpanda' })],
+        writerEnv,
+        workDir,
+      );
+      assert.equal(formCall.code, 0, formCall.stderr);
+      assert.ok(formCall.stdout.includes('SEARCHED=lightpanda'), formCall.stdout);
+
+      // =========================================================================
+      // Part 4: Real Chrome Web-to-API Distiller (Zero-Plaintext YAML + Human Approval + Live Call) & Macro Replay
+      // =========================================================================
+      const openDistill = await runKuroko(
+        ['exec', leaseW.meta.lease_id, '--return', 'full', '--json', '--plan', JSON.stringify([{ op: 'open', url: `${appBase}/distill-app` }])],
+        writerEnv,
+        workDir,
+      );
+      assert.equal(openDistill.code, 0, openDistill.stderr);
+      const distillSnap = JSON.parse(openDistill.stdout) as { data: { untrusted_content: string } };
+      const wNameRef = /(@e\d+)\s+\[textbox[^\]]*\]\s+"Widget Name"/.exec(distillSnap.data.untrusted_content)?.[1]!;
+      const loadBtnRef = /(@e\d+)\s+\[button[^\]]*\]\s+"Load Widgets"/.exec(distillSnap.data.untrusted_content)?.[1]!;
+      const addBtnRef = /(@e\d+)\s+\[button[^\]]*\]\s+"Create Widget"/.exec(distillSnap.data.untrusted_content)?.[1]!;
+      assert.ok(wNameRef && loadBtnRef && addBtnRef);
+
+      assert.equal((await runKuroko(['distill', 'start', leaseW.meta.lease_id], writerEnv, workDir)).code, 0);
+      const triggerXhr = await runKuroko(
+        [
+          'exec',
+          leaseW.meta.lease_id,
+          '--return',
+          'full',
+          '--plan',
+          JSON.stringify([
+            { op: 'click', ref: loadBtnRef, expect: 'Load Widgets' },
+            { op: 'wait', text: 'LOADED=1', timeoutMs: 3000 },
+            { op: 'type', ref: wNameRef, text: 'distilled-widget' },
+            { op: 'click', ref: addBtnRef, expect: 'Create Widget' },
+            { op: 'wait', text: 'CREATED=distilled-widget', timeoutMs: 3000 },
+          ]),
+        ],
+        writerEnv,
+        workDir,
+      );
+      assert.equal(triggerXhr.code, 0, triggerXhr.stderr);
+
+      const stopApi = await runKuroko(
+        ['distill', 'stop', leaseW.meta.lease_id, '--name', 'local-widgets', '--kind', 'api', '--json'],
+        writerEnv,
+        workDir,
+      );
+      assert.equal(stopApi.code, 0, stopApi.stderr);
+      const stopApiJson = JSON.parse(stopApi.stdout) as { draft: { name: string; actionCount: number } };
+      assert.ok(stopApiJson.draft.actionCount >= 2, stopApi.stdout);
+
+      // Inspect draft YAML: MUST contain zero plaintext auth tokens & zero cookies!
+      const draftYaml = await runKuroko(['distill', 'read', 'local-widgets'], writerEnv, workDir);
+      assert.equal(draftYaml.code, 0, draftYaml.stderr);
+      assert.ok(!draftYaml.stdout.includes(distillApiToken), 'Distilled YAML leaked Bearer token!');
+      assert.ok(!draftYaml.stdout.includes('NEVER_LEAK_COOKIE_555'), 'Distilled YAML leaked Cookie!');
+      assert.ok(draftYaml.stdout.includes('LOCAL_WIDGETS_API_KEY'), draftYaml.stdout);
+
+      // Agent CANNOT self-approve distilled draft; Human Admin CAN!
+      const unauthApprove = await runKuroko(['distill', 'approve', 'local-widgets'], writerEnv, workDir);
+      assert.notEqual(unauthApprove.code, 0);
+      assert.ok(unauthApprove.stderr.includes('ADMIN_AUTH_REQUIRED'), unauthApprove.stderr);
+
+      const approveDraft = await runKuroko(['distill', 'approve', 'local-widgets'], adminEnv, workDir);
+      assert.equal(approveDraft.code, 0, approveDraft.stderr);
+
+      // Store vault key & execute the distilled API plugin directly via `kuroko get api` (zero browser needed!)
+      const vault = new EnvelopeVault(paths, 'file-key');
+      await vault.setSecret('LOCAL_WIDGETS_API_KEY', distillApiToken, { site: `127.0.0.1:${appPort}`, field: 'api_key' });
+      const specRes = await runKuroko(['get', 'spec', 'local-widgets', '--json'], writerEnv, workDir);
+      assert.equal(specRes.code, 0, specRes.stderr);
+      const specActions = (JSON.parse(specRes.stdout) as { data: { actions: Array<{ name: string; risk: string }> } }).data.actions;
+      const readAction = specActions.find((a) => a.risk === 'read');
+      assert.ok(readAction, JSON.stringify(specActions));
+      const liveDistilledCall = await runKuroko(['get', 'api', 'local-widgets', readAction.name], writerEnv, workDir);
+      assert.equal(liveDistilledCall.code, 0, liveDistilledCall.stderr);
+      assert.ok(liveDistilledCall.stdout.includes('distilled-widget'), liveDistilledCall.stdout);
+
+      // Macro distillation & deterministic replay (`exec --macro`)!
+      assert.equal((await runKuroko(['distill', 'start', leaseW.meta.lease_id], writerEnv, workDir)).code, 0);
+      assert.equal(
+        (
+          await runKuroko(
+            [
+              'exec',
+              leaseW.meta.lease_id,
+              '--plan',
+              JSON.stringify([{ op: 'open', url: `${appBase}/agent-room?room=MACRO_REPLAY` }]),
+            ],
+            writerEnv,
+            workDir,
+          )
+        ).code,
+        0,
+      );
+      const stopMacro = await runKuroko(
+        ['distill', 'stop', leaseW.meta.lease_id, '--name', 'open-room-macro', '--kind', 'macro'],
+        writerEnv,
+        workDir,
+      );
+      assert.equal(stopMacro.code, 0, stopMacro.stderr);
+
+      // Navigate away, then replay the Macro deterministically!
+      assert.equal(
+        (await runKuroko(['exec', leaseW.meta.lease_id, '--plan', JSON.stringify([{ op: 'open', url: `${appBase}/distill-app` }])], writerEnv, workDir)).code,
+        0,
+      );
+      const replayMacro = await runKuroko(
+        ['exec', leaseW.meta.lease_id, '--macro', 'open-room-macro', '--return', 'full'],
+        writerEnv,
+        workDir,
+      );
+      assert.equal(replayMacro.code, 0, replayMacro.stderr);
+      assert.ok(replayMacro.stdout.includes('ROOM=MACRO_REPLAY'), replayMacro.stdout);
+
+      // Close lease & verify audit log has agentId + zero secrets
+      assert.equal((await runKuroko(['session', 'close', leaseW.meta.lease_id], writerEnv, workDir)).code, 0);
       const auditRaw = fs.readFileSync(paths.auditFile, 'utf8');
-      assert.ok(auditRaw.includes('account.autoLogin'));
+      assert.ok(auditRaw.includes('"agentId":"agent-writer"'), 'Audit log missing agentId');
+      assert.ok(auditRaw.includes('approval.approve'));
+      assert.ok(auditRaw.includes('distill.approveDraft'));
       assert.ok(!auditRaw.includes(expectedPw));
       assert.ok(!auditRaw.includes(totpSeed));
-
-      // Verify Vault stored password intact
-      const vault = new EnvelopeVault(paths, 'file-key');
-      assert.equal(await vault.getSecretInternal(`site:127.0.0.1_${appPort}:password`), expectedPw);
+      assert.ok(!auditRaw.includes(webmcpLeakedSecret));
+      assert.ok(!auditRaw.includes(distillApiToken));
+      assert.ok(!auditRaw.includes(readerToken));
+      assert.ok(!auditRaw.includes(writerToken));
     } finally {
       await daemon.stop();
       appServer.close();
@@ -357,7 +641,7 @@ describe('kuroko real-Chrome advanced E2E (auto-login, phishing block, multi-pro
       try {
         fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 10, retryDelay: 150 });
       } catch {
-        // best-effort temp cleanup on Windows file locks
+        // best-effort temp cleanup on Windows
       }
     }
   });

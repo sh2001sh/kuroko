@@ -7,6 +7,7 @@ import {
   ContextManager,
   getKurokoPaths,
   loadConfig,
+  parseDurationMs,
   saveConfig,
   type IpcResponse,
   type KurokoPaths,
@@ -134,74 +135,74 @@ function openUrlInHostBrowser(url: string): void {
   }
 }
 
-const HELP_TEXT = `kuroko — Local-first personal identity, hot-pluggable context & isolated browser runtime
+const HELP_TEXT = `kuroko v1.0 — Authenticated AI-Native Browser Runtime, Zero-Plaintext Vault & Multi-Agent Control Plane
 
-Usage:
-  kuroko init [--login] [--yolo]            Initialize ~/.kuroko, skills, permissions (optional --yolo for zero-prompt mode)
+AI-Native Browser Primitives (v1.0):
+  kuroko session open [url] [--account <id>] [--engine auto|chromium|lightpanda] [--ttl 15m]
+  kuroko session list [--all]               List active Per-Tab Session Leases
+  kuroko session snap <sess_id> [--diff|--full|--compact]  ARIA Snapshot / Incremental Delta
+  kuroko session read <sess_id> [--format markdown|snapshot]
+  kuroko session close <sess_id>            Release Tab Lease & close tab
+  kuroko exec <sess_id> (--plan '<JSON>' | --plan-file <file> | --macro <name> [--vars '<JSON>'])
+                        [--return diff|full|markdown|none] [--snap <id>] [--no-wait]
+                                            Atomic declarative batch execution returning compact Delta
+  kuroko read <url> [--account <id>] [--engine auto|chromium|lightpanda] [--format markdown|snapshot]
+                                            Fast Markdown content extraction (zero-pixel Lightpanda or Chromium)
+  kuroko webmcp list <sess_id>              Discover native WebMCP tools & synthesized HTML <form> tools
+  kuroko webmcp call <sess_id> <tool> [--args '<JSON>'] [--no-wait]
+  kuroko distill start <sess_id>            Start same-origin XHR/Fetch + Macro recording
+  kuroko distill stop <sess_id> --name <n> [--kind api|macro]
+  kuroko distill list | read <name>         Inspect pending zero-plaintext API drafts & Macros
+  kuroko distill approve <name> | discard <name> | delete-macro <name>   (Human Control Plane)
+  kuroko watch <sess_id> [--ttl 10m] [--open]      On-demand per-Tab visual Screencast handoff
+  kuroko wait-human <sess_id> [--timeout 2m]       Wait for CAPTCHA/2FA clearance on a session
+
+Multi-Agent Governance & Approvals:
+  kuroko agent list                         List registered Agents & resolved caller identity
+  kuroko agent create <id> [--label "..."] [--permission autonomous|require-approval|read-only|paused]
+  kuroko agent rotate-token <id>            Rotate KUROKO_AGENT_TOKEN (SHA-256 stored)
+  kuroko agent pause <id> | resume <id>     Single-Agent Kill-Switch (revokes active leases)
+  kuroko agent grant <agent> <account> <autonomous|require-approval|read-only|paused|default>
+  kuroko agent set-default <agent> <autonomous|require-approval|read-only|paused>
+  kuroko agent revoke <id>                  Revoke Agent token & delete registration
+  kuroko approvals [--all]                  List pending (or historical) HITL approval requests
+  kuroko approve <id> | deny <id> [--reason "..."]  Resolve a pending Agent write approval
+
+Accounts, Vault, Plugins & Control Plane:
+  kuroko init [--login] [--yolo]            Initialize ~/.kuroko, skills & permissions
   kuroko connect [--sync]                   Inspect Harnesses (Claude/Codex/DSH/Agents) & sync SKILL.md
-  kuroko capabilities                       Show all user-authorized accounts, permissions, API plugins & contexts
-  kuroko account <list|add|set-perm|login|open|auto-login|remove>  Manage user accounts & per-account permissions
-  kuroko pause | resume                     Global Kill-Switch: immediately pause or resume all Agent access
-  kuroko doctor                             Verify Node, browser, vault, Chrome/Firefox bridges, mail, policy lock & daemon
-  kuroko mode <standard|yolo|status>        Switch between standard guardrails and YOLO direct pass-through mode
-  kuroko policy <lock|unlock|status>        Lock policy.yaml SHA-256 into OS Keychain (anti-tamper guard)
-  kuroko allow <host> [--ttl 15m]           Temporarily allow a host/port in daemon memory (list | remove <host>)
+  kuroko capabilities [--all]               Show authorized accounts, effective permissions, engines & plugins
+  kuroko account <list|add|set-perm|login|mark-logged-in|open|auto-login|remove>
+  kuroko pause | resume                     Global Kill-Switch: immediately pause/resume all Agents
+  kuroko doctor                             Verify Node, Chromium/Lightpanda, Agents, Vault, Mail & Daemon
+  kuroko mode <standard|yolo|status>        Switch between standard guardrails and YOLO mode
+  kuroko policy <lock|unlock|status>        Lock policy.yaml SHA-256 into OS Keychain
+  kuroko allow <host> [--ttl 15m]           Temporarily allow a host/port in daemon memory (list | remove)
   kuroko trust [path]                       Trust a project .kuroko.yaml (SHA-256 pinned)
   kuroko daemon <start|stop|status>         Manage local kuroko-daemon
   kuroko ctx <mount|unmount|status> [...]   Manage hot-pluggable context packs (--ttl 15m)
-  kuroko plugin <store|list|install|remove|create>  Manage YAML proxy & kuroko-exec-v1 plugins
+  kuroko plugin <store|list|install|remove|create>  Manage YAML API proxy & kuroko-exec-v1 plugins
   kuroko recipe <list|install <name>>       List or install bundled site navigation recipes
-  kuroko vault <list|set|totp-set|delete>   Manage encrypted vault metadata (set/totp-set read stdin)
+  kuroko vault <list|set|totp-set|delete>   Manage sealed vault metadata (set/totp-set read stdin)
   kuroko mail <setup|auth|status> [...]     Configure IMAP, Gmail PKCE OAuth, or Outlook PKCE OAuth
-  kuroko ui [--ttl 30m] [--no-open]         Launch ephemeral local Glass-Box Web Dashboard (127.0.0.1 + SSE + Vault form)
-  kuroko ui-stop                            Stop active local Glass-Box Web Dashboard
-  kuroko audit [--tail 20]                  View recent structured audit entries
+  kuroko browser <install|handoff|handoff-stop>     Install Chrome for Testing or pair Chrome extension
+  kuroko ui [--ttl 30m] [--no-open]         Launch local Glass-Box Dashboard & AI Control Tower
+  kuroko ui-stop                            Stop active Dashboard server
+  kuroko audit [--tail 20]                  View structured audit log (with agentId & sessionId)
 
-Read-only (Harness auto-allowable):
+Read-only Data & Connectors:
   kuroko get ctx <list|read <name>>
-  kuroko get chrome-history [--query <q>] [--limit 20] [--days 30]
-  kuroko get chrome-bookmarks [--query <q>] [--limit 50]
-  kuroko get firefox-history [--query <q>] [--limit 20] [--days 30]
-  kuroko get firefox-bookmarks [--query <q>] [--limit 50]
-  kuroko get vault list
-  kuroko get catalog
-  kuroko get spec <connector>
+  kuroko get <chrome-history|chrome-bookmarks|firefox-history|firefox-bookmarks> [--query <q>]
+  kuroko get vault list | catalog | spec <connector>
   kuroko get api <connector> <action> [--<param> <val>...]
-  kuroko browser snapshot [--profile <p>]   ARIA Snapshot Shield (pierces Shadow DOM & iframes)
-  kuroko browser network [--errors-only]    Inspect redacted recent XHR/Fetch/Document traffic
-  kuroko browser downloads [--profile <p>]  List metadata of files in isolated downloads directory
-  kuroko browser screenshot [--full-page]   Capture secret-masked PNG (opaque blackout over redacted nodes)
-  kuroko browser tabs [--profile <p>]
 
-Navigation & Browser Lifecycle:
-  kuroko browser install [--dry-run]        Download official Chrome for Testing fallback into ~/.kuroko/browsers
-  kuroko browser open <url> [--profile <p>]
-  kuroko browser switch-tab <targetId>
-  kuroko browser focus | close
-  kuroko browser watch [--ttl 10m] [--open] Start interactive CDP Screencast viewer for headless/background handoff
-  kuroko browser watch-stop                 Stop active CDP Screencast watch server
-  kuroko browser handoff [--ttl 2m]         Start single-use receiver for the Chrome session-handoff extension
-  kuroko browser wait-human [--timeout 2m]  Wait for CAPTCHA/2FA clearance and auto-hide browser back to background
-
-State-changing Actions (Harness HITL approval — or auto-allowed in YOLO mode):
-  kuroko act browser-click <@ref> [--snap <id>] [--expect "<label>"] [--host <host>]
-  kuroko act browser-type <@ref> "<text>" [--no-clear] [--snap <id>]
-  kuroko act browser-select <@ref> "<value>" [--snap <id>]
-  kuroko act browser-press <Enter|Escape|Tab|...>
-  kuroko act browser-scroll [up|down] [--amount 600]
-  kuroko act browser-wait [--ms 1000] [--text "<needle>"] [--timeout 10000]
-  kuroko act browser-fill-secret <@ref> --site <domain> --field <user|password> [--create-if-missing]
-  kuroko act browser-fill-totp <@ref> --site <domain> [--key <KEY>] [--snap <id>]
-  kuroko act browser-upload <@ref> --file <path> [--snap <id>]
-  kuroko act vault-capture (--from <@ref> | --click-copy <@ref>) --as <KEY> [--snap <id>]
+Non-Browser Actions & Secret Execution:
+  kuroko act api <connector> <action> [--<param> <val>...] [--no-wait]
+  kuroko act mail-otp --from <domain> [--since 5m]
+  kuroko act mail-open-link --from <domain> [--since 5m]
   kuroko act vault-capture-download --as <KEY> [--file <name>] [--keep]
   kuroko act env-write --key <KEY> [--env <ENV_NAME>] --file .env
   kuroko act ctx-save <sites/name.md> (--content "..." | --file <path>)
-  kuroko act mail-otp --from <domain> [--since 5m]
-  kuroko act mail-open-link --from <domain> [--since 5m]
-  kuroko act api <connector> <action> [--<param> <val>...]
-
-Zero-plaintext Secret Execution:
   kuroko run --with <KEY1,KEY2> -- <command...>
 
 Global flags:
@@ -214,9 +215,9 @@ function getCliVersion(): string {
   try {
     const pkgPath = new URL('../package.json', import.meta.url);
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version ?? '0.2.1';
+    return pkg.version ?? '1.0.0';
   } catch {
-    return '0.2.1';
+    return '1.0.0';
   }
 }
 
@@ -668,7 +669,7 @@ export async function runCli(argv: string[]): Promise<number> {
           : entries
               .map(
                 (e) =>
-                  `${e.ts} [${e.risk}/${e.status}] ${e.action}${e.target ? ` target=${e.target}` : ''}${e.keyName ? ` key=${e.keyName}` : ''}${e.url ? ` url=${e.url}` : ''}${e.detail ? ` (${e.detail})` : ''}`,
+                  `${e.ts} [${e.risk}/${e.status}]${e.agentId ? ` agent=${e.agentId}` : ''}${e.sessionId ? ` sess=${e.sessionId}` : ''} ${e.action}${e.target ? ` target=${e.target}` : ''}${e.keyName ? ` key=${e.keyName}` : ''}${e.url ? ` url=${e.url}` : ''}${e.detail ? ` (${e.detail})` : ''}`,
               )
               .join('\n');
       printOutput(jsonMode, { entries }, lines);
@@ -1185,8 +1186,15 @@ export async function runCli(argv: string[]): Promise<number> {
       assertIpcOk(res, jsonMode);
       if (!res.ok) return 1;
       const cap = res.data!;
+      const callerInfo = cap.caller
+        ? ` | agent=${cap.caller.agentId}${cap.caller.paused ? ' (PAUSED)' : ''}`
+        : '';
+      const engineInfo = cap.engines
+        ? ` | engine=${cap.engines.defaultEngine} (ai_lite=${cap.engines.aiLiteMode}, lightpanda=${cap.engines.lightpandaAvailable ? 'ready' : 'unavailable'})`
+        : '';
       const lines = [
-        `Status: ${cap.agentPaused ? 'PAUSED (Kill-Switch active)' : 'ACTIVE'} | mode=${cap.permissionMode}`,
+        `Status: ${cap.agentPaused ? 'PAUSED (Kill-Switch active)' : 'ACTIVE'} | mode=${cap.permissionMode}${callerInfo}${engineInfo}`,
+        ...(typeof cap.activeLeases === 'number' ? [`Active Session Leases: ${cap.activeLeases}`] : []),
         '',
         `Authorized Accounts (${cap.accounts.length}):`,
         ...(cap.accounts.length === 0
@@ -1233,7 +1241,7 @@ export async function runCli(argv: string[]): Promise<number> {
         const target = positional[2];
         if (!target) {
           throw new Error(
-            'Usage: kuroko account add <preset-or-id> [--label "..."] [--domain <host>] [--username <u>] [--permission autonomous|read-only|paused] [--notes "..."] [--api-key-stdin|--password-stdin|--totp-stdin]',
+            'Usage: kuroko account add <preset-or-id> [--label "..."] [--domain <host>] [--username <u>] [--permission autonomous|require-approval|read-only|paused] [--notes "..."] [--api-key-stdin|--password-stdin|--totp-stdin]',
           );
         }
         let apiKey: string | undefined;
@@ -1280,7 +1288,7 @@ export async function runCli(argv: string[]): Promise<number> {
         const acctId = positional[2];
         const perm = positional[3];
         if (!acctId || !perm) {
-          throw new Error('Usage: kuroko account set-perm <id> <autonomous|read-only|paused>');
+          throw new Error('Usage: kuroko account set-perm <id> <autonomous|require-approval|read-only|paused>');
         }
         const auth = await resolveControlPlaneAdminToken(
           paths,
@@ -1732,7 +1740,847 @@ export async function runCli(argv: string[]): Promise<number> {
       throw new Error(`Unknown "kuroko get" resource: "${resource ?? ''}"`);
     }
 
-    // --- Browser Commands ---
+    // =========================================================================
+    // v1.0 AI-Native Browser Primitives: session, exec, read, webmcp, distill,
+    // watch, wait-human + Multi-Agent Governance (agent, approvals, approve, deny)
+    // =========================================================================
+
+    if (cmd === 'session' || cmd === 'sessions') {
+      const sub = positional[1] ?? 'list';
+
+      if (sub === 'open') {
+        const url = positional[2] ?? getStringFlag(flags, 'url');
+        const account = getStringFlag(flags, 'account');
+        const engine = getStringFlag(flags, 'engine');
+        const ttl = getStringFlag(flags, 'ttl');
+        const res = await callDaemon<{
+          lease: {
+            leaseId: string;
+            ownerAgentId: string;
+            profile: string;
+            accountId?: string;
+            engine: string;
+            url: string;
+            expiresAt: string;
+          };
+          snap_id: string;
+          webmcp_tools?: Array<{ name: string; source: string; readOnly?: boolean }>;
+          untrusted_content: string;
+        }>(paths, 'session.open', {
+          url,
+          account,
+          engine,
+          ttl,
+          profile,
+          cwd,
+        });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const lease = res.data!.lease;
+        const header = `[${res.status}] lease=${lease.leaseId} agent=${lease.ownerAgentId} engine=${lease.engine} profile=${lease.profile}${lease.accountId ? ` account=${lease.accountId}` : ''} snap=${res.data?.snap_id ?? ''} url=${lease.url} expires=${lease.expiresAt}`;
+        const hint =
+          res.status === 'HUMAN_ACTION_REQUIRED'
+            ? `\nHint: run "kuroko watch ${lease.leaseId} --open" and optionally "kuroko wait-human ${lease.leaseId}".`
+            : '';
+        printOutput(jsonMode, res, `${header}${hint}\n${res.data?.untrusted_content ?? ''}`);
+        return 0;
+      }
+
+      if (sub === 'list') {
+        const showAll = getBoolFlag(flags, 'all');
+        let adminToken: string | undefined;
+        if (showAll) {
+          const auth = await resolveControlPlaneAdminToken(paths, 'session list --all', true);
+          adminToken = auth.adminToken;
+        }
+        const res = await callDaemon<{
+          leases: Array<{
+            leaseId: string;
+            ownerAgentId: string;
+            profile: string;
+            accountId?: string;
+            engine: string;
+            url: string;
+            snapId?: string;
+            distillActive?: boolean;
+            expiresAt: string;
+          }>;
+          agentId: string;
+        }>(paths, 'session.list', { all: showAll, cwd }, { adminToken });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const leases = res.data?.leases ?? [];
+        const text =
+          leases.length === 0
+            ? `(no active session leases for agent "${res.data?.agentId ?? 'default-local'}")`
+            : leases
+                .map(
+                  (l) =>
+                    `${l.leaseId}  agent=${l.ownerAgentId}  engine=${l.engine}  profile=${l.profile}${l.accountId ? ` account=${l.accountId}` : ''}${l.distillActive ? ' [DISTILLING]' : ''}  snap=${l.snapId ?? '-'}  ${l.url}`,
+                )
+                .join('\n');
+        printOutput(jsonMode, res.data, text);
+        return 0;
+      }
+
+      if (sub === 'snap' || sub === 'snapshot') {
+        const leaseId = positional[2];
+        if (!leaseId) throw new Error('Usage: kuroko session snap <sess_id> [--diff|--full|--compact]');
+        const mode = getBoolFlag(flags, 'full')
+          ? 'full'
+          : getBoolFlag(flags, 'compact')
+            ? 'compact'
+            : 'diff';
+        const res = await callDaemon<{
+          snap_id: string;
+          untrusted_content: string;
+        }>(paths, 'session.snap', { leaseId, mode, cwd });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const header = `[${res.status}] lease=${leaseId} snap=${String(res.meta?.snap_id ?? '')} mode=${mode} url=${String(res.meta?.url ?? '')} redacted=${String(res.meta?.redacted_count ?? 0)}`;
+        const hint =
+          res.status === 'HUMAN_ACTION_REQUIRED'
+            ? `\nHint: run "kuroko watch ${leaseId} --open" and optionally "kuroko wait-human ${leaseId}".`
+            : '';
+        printOutput(jsonMode, res, `${header}${hint}\n${res.data?.untrusted_content ?? ''}`);
+        return 0;
+      }
+
+      if (sub === 'read') {
+        const leaseId = positional[2];
+        if (!leaseId) throw new Error('Usage: kuroko session read <sess_id> [--format markdown|snapshot]');
+        const format = getStringFlag(flags, 'format') === 'snapshot' ? 'snapshot' : 'markdown';
+        const res = await callDaemon<{
+          url: string;
+          title: string;
+          redactedCount: number;
+          untrusted_content: string;
+        }>(paths, 'session.read', { leaseId, format, cwd });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const header = `[${res.status}] lease=${leaseId} format=${format} url=${res.data?.url ?? ''} redacted=${res.data?.redactedCount ?? 0}`;
+        printOutput(jsonMode, res, `${header}\n${res.data?.untrusted_content ?? ''}`);
+        return 0;
+      }
+
+      if (sub === 'close' || sub === 'rm') {
+        const leaseId = positional[2];
+        if (!leaseId) throw new Error('Usage: kuroko session close <sess_id>');
+        const res = await callDaemon<{ leaseId: string; closed: boolean }>(paths, 'session.close', {
+          leaseId,
+          cwd,
+        });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          res.data?.closed ? `Closed session lease "${leaseId}".` : `Session lease "${leaseId}" was not active.`,
+        );
+        return 0;
+      }
+
+      throw new Error(`Unknown session subcommand: "${sub}". Expected open | list | snap | read | close.`);
+    }
+
+    if (cmd === 'exec') {
+      const leaseId = positional[1];
+      if (!leaseId) {
+        throw new Error(
+          'Usage: kuroko exec <sess_id> (--plan \'<JSON>\' | --plan-file <file> | --macro <name> [--vars \'<JSON>\']) [--return diff|full|markdown|none] [--snap <id>] [--no-wait]',
+        );
+      }
+      const planRaw = getStringFlag(flags, 'plan');
+      const planFile = getStringFlag(flags, 'plan-file');
+      const macroName = getStringFlag(flags, 'macro');
+      const varsRaw = getStringFlag(flags, 'vars');
+      const returnMode = getStringFlag(flags, 'return') ?? 'diff';
+      const snapId = getStringFlag(flags, 'snap');
+      const noWait = getBoolFlag(flags, 'no-wait');
+      const approvalTimeout = getStringFlag(flags, 'approval-timeout');
+
+      let planObj: unknown;
+      let varsObj: Record<string, string> | undefined;
+
+      if (macroName) {
+        if (varsRaw) {
+          try {
+            varsObj = JSON.parse(varsRaw) as Record<string, string>;
+          } catch {
+            throw new Error('--vars must be valid JSON object, e.g. --vars \'{"org":"acme"}\'');
+          }
+        }
+      } else {
+        let jsonText = planRaw;
+        if (jsonText === '-') {
+          jsonText = await readStdinTrimmed();
+        } else if (!jsonText && planFile) {
+          jsonText = fs.readFileSync(path.resolve(cwd, planFile), 'utf8');
+        }
+        if (!jsonText) {
+          throw new Error('kuroko exec requires --plan \'<JSON>\', --plan-file <file>, or --macro <name>.');
+        }
+        try {
+          planObj = JSON.parse(jsonText);
+        } catch (err) {
+          throw new Error(
+            `Invalid JSON in --plan: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      const waitBudgetMs = noWait
+        ? 60_000
+        : Math.max(180_000, (approvalTimeout ? parseDurationMs(approvalTimeout) : 120_000) + 30_000);
+
+      const res = await callDaemon<{
+        ok: boolean;
+        status: string;
+        completedSteps: number;
+        totalSteps: number;
+        snapId?: string;
+        url: string;
+        stepResults: Array<{
+          index: number;
+          op: string;
+          ok: boolean;
+          summary?: string;
+          data?: Record<string, unknown>;
+          error?: string;
+        }>;
+        untrusted_content?: string;
+        approval?: { id: string; summary: string };
+      }>(
+        paths,
+        'exec.plan',
+        {
+          leaseId,
+          plan: planObj,
+          macro: macroName,
+          vars: varsObj,
+          returnMode,
+          snapId,
+          noWait,
+          approvalTimeout,
+          cwd,
+        },
+        { timeoutMs: waitBudgetMs },
+      );
+      assertIpcOk(res, jsonMode);
+      if (!res.ok) return 1;
+      const d = res.data!;
+      const lines = [
+        `[${res.status}] lease=${leaseId} steps=${d.completedSteps}/${d.totalSteps} snap=${d.snapId ?? '-'} url=${d.url}`,
+        ...(d.stepResults ?? []).map(
+          (s) =>
+            `  #${s.index} ${s.op}: ${s.ok ? 'OK' : 'FAIL'}${s.summary ? ` (${s.summary})` : ''}${s.error ? ` — ${s.error}` : ''}`,
+        ),
+      ];
+      if (res.status === 'HUMAN_ACTION_REQUIRED') {
+        lines.push(`Hint: run "kuroko watch ${leaseId} --open" and optionally "kuroko wait-human ${leaseId}".`);
+      }
+      if (d.untrusted_content) {
+        lines.push(d.untrusted_content);
+      }
+      printOutput(jsonMode, res, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'read') {
+      const url = positional[1] ?? getStringFlag(flags, 'url');
+      if (!url) {
+        throw new Error(
+          'Usage: kuroko read <url> [--account <id>] [--engine auto|chromium|lightpanda] [--format markdown|snapshot]',
+        );
+      }
+      const res = await callDaemon<{
+        url: string;
+        title: string;
+        engine: string;
+        redactedCount: number;
+        untrusted_content: string;
+      }>(paths, 'read.url', {
+        url,
+        account: getStringFlag(flags, 'account'),
+        engine: getStringFlag(flags, 'engine'),
+        format: getStringFlag(flags, 'format') === 'snapshot' ? 'snapshot' : 'markdown',
+        profile,
+        cwd,
+      });
+      assertIpcOk(res, jsonMode);
+      if (!res.ok) return 1;
+      const header = `[${res.status}] engine=${res.data?.engine ?? 'chromium'} url=${res.data?.url ?? url} title="${res.data?.title ?? ''}" redacted=${res.data?.redactedCount ?? 0}`;
+      printOutput(jsonMode, res, `${header}\n${res.data?.untrusted_content ?? ''}`);
+      return 0;
+    }
+
+    if (cmd === 'webmcp') {
+      const sub = positional[1];
+      const leaseId = positional[2];
+      if (sub === 'list') {
+        if (!leaseId) throw new Error('Usage: kuroko webmcp list <sess_id>');
+        const res = await callDaemon<{
+          url: string;
+          nativeAvailable: boolean;
+          tools: Array<{
+            name: string;
+            description: string;
+            source: string;
+            readOnly?: boolean;
+            inputSchema?: Record<string, unknown>;
+          }>;
+        }>(paths, 'webmcp.list', { leaseId, cwd });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const tools = res.data?.tools ?? [];
+        const lines = [
+          `WebMCP tools on ${res.data?.url ?? leaseId} (native=${res.data?.nativeAvailable ? 'yes' : 'no'}, count=${tools.length}):`,
+          ...(tools.length === 0
+            ? ['  (no native WebMCP tools or HTML forms discovered on current page)']
+            : tools.map(
+                (t) =>
+                  `  - ${t.name} [${t.source}${t.readOnly ? '/readOnly' : '/write'}]  ${t.description}`,
+              )),
+        ];
+        printOutput(jsonMode, res.data, lines.join('\n'));
+        return 0;
+      }
+      if (sub === 'call') {
+        const tool = positional[3];
+        if (!leaseId || !tool) {
+          throw new Error('Usage: kuroko webmcp call <sess_id> <tool> [--args \'<JSON>\'] [--no-wait]');
+        }
+        let parsedArgs: Record<string, unknown> = {};
+        const argsRaw = getStringFlag(flags, 'args');
+        if (argsRaw) {
+          try {
+            parsedArgs = JSON.parse(argsRaw) as Record<string, unknown>;
+          } catch {
+            throw new Error('--args must be valid JSON object.');
+          }
+        }
+        const noWait = getBoolFlag(flags, 'no-wait');
+        const res = await callDaemon<{
+          ok: boolean;
+          source: string;
+          snapId?: string;
+          untrusted_content: string;
+        }>(
+          paths,
+          'webmcp.call',
+          { leaseId, tool, args: parsedArgs, noWait, cwd },
+          { timeoutMs: noWait ? 60_000 : 180_000 },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const header = `[${res.status}] webmcp.${tool} (${res.data?.source ?? 'native'}) snap=${res.data?.snapId ?? '-'}`;
+        printOutput(jsonMode, res, `${header}\n${res.data?.untrusted_content ?? ''}`);
+        return 0;
+      }
+      throw new Error(`Unknown webmcp subcommand: "${sub ?? ''}". Expected list | call.`);
+    }
+
+    if (cmd === 'distill') {
+      const sub = positional[1] ?? 'list';
+
+      if (sub === 'start') {
+        const leaseId = positional[2];
+        if (!leaseId) throw new Error('Usage: kuroko distill start <sess_id>');
+        const res = await callDaemon<{ lease: { leaseId: string; url: string }; startedAt: string }>(
+          paths,
+          'distill.start',
+          { leaseId, cwd },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          `OK: recording same-origin JSON XHR/Fetch + Macro steps on lease ${leaseId} (url=${res.data?.lease.url ?? ''})`,
+        );
+        return 0;
+      }
+
+      if (sub === 'stop') {
+        const leaseId = positional[2];
+        const name = getStringFlag(flags, 'name') ?? positional[3];
+        const kind = getStringFlag(flags, 'kind') === 'macro' ? 'macro' : 'api';
+        if (!leaseId || !name) {
+          throw new Error('Usage: kuroko distill stop <sess_id> --name <name> [--kind api|macro]');
+        }
+        const res = await callDaemon<{
+          kind: 'api' | 'macro';
+          draft?: { name: string; actionCount: number; filePath: string; origin: string };
+          macro?: { name: string; steps: unknown[] };
+          capturedExchanges: number;
+          recordedSteps: number;
+        }>(paths, 'distill.stop', { leaseId, name, kind, cwd });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const d = res.data!;
+        const msg =
+          d.kind === 'api' && d.draft
+            ? `OK: distilled "${d.draft.name}" (${d.draft.actionCount} actions from ${d.capturedExchanges} same-origin JSON exchanges) -> ${d.draft.filePath}\nReview via "kuroko distill read ${d.draft.name}" and approve via "kuroko distill approve ${d.draft.name}" (or kuroko ui).`
+            : `OK: saved deterministic Macro "${d.macro?.name ?? name}" (${d.recordedSteps} steps)\nReplay anytime via: kuroko exec <sess_id> --macro ${d.macro?.name ?? name}`;
+        printOutput(jsonMode, res.data, msg);
+        return 0;
+      }
+
+      if (sub === 'list') {
+        const res = await callDaemon<{
+          drafts: Array<{ name: string; origin: string; actionCount: number; createdAt: string }>;
+          macros: Array<{ name: string; steps: unknown[]; createdAt: string }>;
+        }>(paths, 'distill.list', { cwd });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const drafts = res.data?.drafts ?? [];
+        const macros = res.data?.macros ?? [];
+        const lines = [
+          `Pending API Drafts (${drafts.length}):`,
+          ...(drafts.length === 0
+            ? ['  (none)']
+            : drafts.map((d) => `  - ${d.name}  (${d.origin}, ${d.actionCount} actions, created ${d.createdAt})`)),
+          '',
+          `Saved Macros (${macros.length}):`,
+          ...(macros.length === 0
+            ? ['  (none)']
+            : macros.map((m) => `  - ${m.name}  (${m.steps.length} steps, created ${m.createdAt})`)),
+        ];
+        printOutput(jsonMode, res.data, lines.join('\n'));
+        return 0;
+      }
+
+      if (sub === 'read' || sub === 'show') {
+        const name = positional[2];
+        if (!name) throw new Error('Usage: kuroko distill read <draft-name>');
+        const res = await callDaemon<{ name: string; content: string }>(paths, 'distill.readDraft', {
+          name,
+          cwd,
+        });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(jsonMode, res.data, res.data?.content ?? '');
+        return 0;
+      }
+
+      if (sub === 'approve') {
+        const name = positional[2];
+        if (!name) throw new Error('Usage: kuroko distill approve <draft-name> [--file <override.yaml>] [--yes]');
+        const overrideFile = getStringFlag(flags, 'file');
+        const content = overrideFile ? fs.readFileSync(path.resolve(cwd, overrideFile), 'utf8') : undefined;
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `distill approve ${name}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon<{ connectorName: string; filename: string }>(
+          paths,
+          'distill.approveDraft',
+          { name, content, cwd },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          `OK: promoted distilled draft "${name}" into active YAML API plugin "${res.data?.connectorName}" (${res.data?.filename}).\nInspect via: kuroko get spec ${res.data?.connectorName}`,
+        );
+        return 0;
+      }
+
+      if (sub === 'discard') {
+        const name = positional[2];
+        if (!name) throw new Error('Usage: kuroko distill discard <draft-name> [--yes]');
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `distill discard ${name}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon<{ name: string; deleted: boolean }>(
+          paths,
+          'distill.discardDraft',
+          { name, cwd },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          res.data?.deleted ? `Discarded API draft "${name}".` : `Draft "${name}" not found.`,
+        );
+        return 0;
+      }
+
+      if (sub === 'delete-macro') {
+        const name = positional[2];
+        if (!name) throw new Error('Usage: kuroko distill delete-macro <macro-name> [--yes]');
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `distill delete-macro ${name}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon<{ name: string; deleted: boolean }>(
+          paths,
+          'distill.deleteMacro',
+          { name, cwd },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          res.data?.deleted ? `Deleted Macro "${name}".` : `Macro "${name}" not found.`,
+        );
+        return 0;
+      }
+
+      throw new Error(
+        `Unknown distill subcommand: "${sub}". Expected start | stop | list | read | approve | discard | delete-macro.`,
+      );
+    }
+
+    if (cmd === 'watch') {
+      const leaseId = positional[1];
+      if (!leaseId) throw new Error('Usage: kuroko watch <sess_id> [--ttl 10m] [--open]');
+      const ttl = getStringFlag(flags, 'ttl');
+      const res = await callDaemon<{
+        profile: string;
+        url: string;
+        port: number;
+        expiresAt: string;
+      }>(paths, 'session.watch', { leaseId, ttl, cwd });
+      assertIpcOk(res, jsonMode);
+      if (!res.ok) return 1;
+      if (getBoolFlag(flags, 'open') && !jsonMode && res.data?.url) {
+        openUrlInHostBrowser(res.data.url);
+      }
+      printOutput(
+        jsonMode,
+        res,
+        `On-demand Live Watch ready for lease "${leaseId}" (expires ${res.data?.expiresAt}):\n${res.data?.url}`,
+      );
+      return 0;
+    }
+
+    if (cmd === 'wait-human') {
+      const leaseId = positional[1];
+      if (!leaseId) throw new Error('Usage: kuroko wait-human <sess_id> [--timeout 2m] [--poll-ms 1200]');
+      const timeout = getStringFlag(flags, 'timeout') ?? '120s';
+      const pollMs = getNumberFlag(flags, 'poll-ms');
+      const res = await callDaemon<{
+        cleared: boolean;
+        status: string;
+        url: string;
+        waitedMs: number;
+      }>(
+        paths,
+        'session.waitHuman',
+        { leaseId, timeout, pollMs, cwd },
+        { timeoutMs: 310_000 },
+      );
+      assertIpcOk(res, jsonMode);
+      if (!res.ok) return 1;
+      printOutput(
+        jsonMode,
+        res,
+        `[${res.status}] human blocker cleared on ${leaseId} in ${res.data?.waitedMs}ms (url=${res.data?.url})`,
+      );
+      return 0;
+    }
+
+    if (cmd === 'agent' || cmd === 'agents') {
+      const sub = positional[1] ?? 'list';
+
+      if (sub === 'list') {
+        const res = await callDaemon<{
+          agents: Array<{
+            id: string;
+            label: string;
+            tokenPrefix: string;
+            paused: boolean;
+            defaultPermission: string;
+            accountPermissions: Record<string, string>;
+            maxConcurrentSessions: number;
+          }>;
+          caller: { agentId: string; isRegistered: boolean; isAnonymous: boolean; isDefaultLocal: boolean };
+        }>(paths, 'agent.list', { cwd });
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        const agents = res.data?.agents ?? [];
+        const callerStr = res.data?.caller
+          ? `Current caller: ${res.data.caller.agentId} (${res.data.caller.isRegistered ? 'authenticated' : res.data.caller.isAnonymous ? 'anonymous' : 'default-local'})`
+          : '';
+        const lines = [
+          callerStr,
+          ...(agents.length === 0
+            ? ['(no registered agents — running in adaptive single-user mode; run `kuroko agent create <id>` to enable multi-agent governance)']
+            : agents.map(
+                (a) =>
+                  `${a.id.padEnd(18)} [${a.paused ? 'PAUSED' : a.defaultPermission}]  token=${a.tokenPrefix}...  max_sessions=${a.maxConcurrentSessions}${Object.keys(a.accountPermissions).length ? `  overrides=${JSON.stringify(a.accountPermissions)}` : ''}`,
+              )),
+        ];
+        printOutput(jsonMode, res.data, lines.join('\n'));
+        return 0;
+      }
+
+      if (sub === 'create') {
+        const agentId = positional[2];
+        if (!agentId) {
+          throw new Error(
+            'Usage: kuroko agent create <id> [--label "..."] [--permission autonomous|require-approval|read-only|paused] [--max-sessions 6] [--notes "..."]',
+          );
+        }
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `agent create ${agentId}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon<{
+          record: { id: string; label: string; defaultPermission: string };
+          token: string;
+        }>(
+          paths,
+          'agent.create',
+          {
+            id: agentId,
+            label: getStringFlag(flags, 'label'),
+            defaultPermission: getStringFlag(flags, 'permission') ?? 'require-approval',
+            maxConcurrentSessions: getNumberFlag(flags, 'max-sessions'),
+            notes: getStringFlag(flags, 'notes'),
+            cwd,
+          },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          [
+            `OK: created agent "${res.data?.record.id}" (defaultPermission=${res.data?.record.defaultPermission})`,
+            'One-time KUROKO_AGENT_TOKEN (save now — only SHA-256 hash is stored):',
+            `KUROKO_AGENT_TOKEN=${res.data?.token}`,
+          ].join('\n'),
+        );
+        return 0;
+      }
+
+      if (sub === 'rotate-token') {
+        const agentId = positional[2];
+        if (!agentId) throw new Error('Usage: kuroko agent rotate-token <id>');
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `agent rotate-token ${agentId}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon<{ record: { id: string }; token: string }>(
+          paths,
+          'agent.rotateToken',
+          { id: agentId, cwd },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          `OK: rotated token for agent "${agentId}".\nKUROKO_AGENT_TOKEN=${res.data?.token}`,
+        );
+        return 0;
+      }
+
+      if (sub === 'pause' || sub === 'resume') {
+        const agentId = positional[2];
+        if (!agentId) throw new Error(`Usage: kuroko agent ${sub} <id>`);
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `agent ${sub} ${agentId}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon<{ agent: { id: string; paused: boolean }; revokedLeases?: number }>(
+          paths,
+          sub === 'pause' ? 'agent.pause' : 'agent.resume',
+          { id: agentId, cwd },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          sub === 'pause'
+            ? `PAUSED agent "${agentId}" (revoked ${res.data?.revokedLeases ?? 0} active lease(s)).`
+            : `RESUMED agent "${agentId}".`,
+        );
+        return 0;
+      }
+
+      if (sub === 'grant') {
+        const agentId = positional[2];
+        const accountId = positional[3];
+        const perm = positional[4];
+        if (!agentId || !accountId || !perm) {
+          throw new Error(
+            'Usage: kuroko agent grant <agent_id> <account_id> <autonomous|require-approval|read-only|paused|default>',
+          );
+        }
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `agent grant ${agentId} ${accountId} ${perm}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon(
+          paths,
+          'agent.grant',
+          { agentId, accountId, permission: perm, cwd },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          `OK: set agent "${agentId}" permission on account "${accountId}" -> ${perm}`,
+        );
+        return 0;
+      }
+
+      if (sub === 'set-default') {
+        const agentId = positional[2];
+        const perm = positional[3];
+        if (!agentId || !perm) {
+          throw new Error(
+            'Usage: kuroko agent set-default <agent_id> <autonomous|require-approval|read-only|paused>',
+          );
+        }
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `agent set-default ${agentId} ${perm}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon(
+          paths,
+          'agent.setDefaultPermission',
+          { id: agentId, permission: perm, cwd },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(jsonMode, res.data, `OK: agent "${agentId}" default permission -> ${perm}`);
+        return 0;
+      }
+
+      if (sub === 'revoke' || sub === 'remove' || sub === 'rm') {
+        const agentId = positional[2];
+        if (!agentId) throw new Error('Usage: kuroko agent revoke <id>');
+        const auth = await resolveControlPlaneAdminToken(
+          paths,
+          `agent revoke ${agentId}`,
+          getBoolFlag(flags, 'yes'),
+        );
+        const res = await callDaemon<{ id: string; deleted: boolean; revokedLeases: number }>(
+          paths,
+          'agent.revoke',
+          { id: agentId, cwd },
+          { adminToken: auth.adminToken },
+        );
+        assertIpcOk(res, jsonMode);
+        if (!res.ok) return 1;
+        printOutput(
+          jsonMode,
+          res.data,
+          res.data?.deleted
+            ? `Revoked agent "${agentId}" (closed ${res.data.revokedLeases} lease(s)).`
+            : `Agent "${agentId}" not found.`,
+        );
+        return 0;
+      }
+
+      throw new Error(
+        `Unknown agent subcommand: "${sub}". Expected list | create | rotate-token | pause | resume | grant | set-default | revoke.`,
+      );
+    }
+
+    if (cmd === 'approvals') {
+      const includeHistory = getBoolFlag(flags, 'all');
+      const res = await callDaemon<{
+        pending: Array<{
+          id: string;
+          agentId: string;
+          accountId?: string;
+          action: string;
+          summary: string;
+          expiresAt: string;
+        }>;
+        recent?: Array<{
+          id: string;
+          status: string;
+          agentId: string;
+          action: string;
+          summary: string;
+          decidedAt?: string;
+        }>;
+      }>(paths, 'approval.list', { includeHistory, cwd });
+      assertIpcOk(res, jsonMode);
+      if (!res.ok) return 1;
+      const pending = res.data?.pending ?? [];
+      const history = res.data?.recent ?? [];
+      const lines = [
+        `Pending Approvals (${pending.length}):`,
+        ...(pending.length === 0
+          ? ['  (none)']
+          : pending.map(
+              (p) =>
+                `  - ${p.id}  agent=${p.agentId}${p.accountId ? ` account=${p.accountId}` : ''}  ${p.action} — ${p.summary}  (expires ${p.expiresAt})`,
+            )),
+        ...(includeHistory && history.length > 0
+          ? [
+              '',
+              `History (${history.length}):`,
+              ...history.map(
+                (h) => `  - ${h.id} [${h.status}] agent=${h.agentId} ${h.action} — ${h.summary}`,
+              ),
+            ]
+          : []),
+      ];
+      printOutput(jsonMode, res.data, lines.join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'approve' || cmd === 'deny') {
+      const approvalId = positional[1];
+      if (!approvalId) {
+        throw new Error(
+          cmd === 'approve'
+            ? 'Usage: kuroko approve <approval_id>'
+            : 'Usage: kuroko deny <approval_id> [--reason "..."]',
+        );
+      }
+      const auth = await resolveControlPlaneAdminToken(
+        paths,
+        `${cmd} ${approvalId}`,
+        getBoolFlag(flags, 'yes'),
+      );
+      const res = await callDaemon<{ approval: { id: string; status: string; summary: string } }>(
+        paths,
+        cmd === 'approve' ? 'approval.approve' : 'approval.deny',
+        { id: approvalId, reason: getStringFlag(flags, 'reason'), cwd },
+        { adminToken: auth.adminToken },
+      );
+      assertIpcOk(res, jsonMode);
+      if (!res.ok) return 1;
+      printOutput(
+        jsonMode,
+        res.data,
+        `OK: ${cmd === 'approve' ? 'approved' : 'denied'} ${res.data?.approval.id} (${res.data?.approval.summary})`,
+      );
+      return 0;
+    }
+
+    // --- Browser Lifecycle (v1.0: install & extension handoff) ---
     if (cmd === 'browser') {
       const sub = positional[1];
       if (sub === 'install') {
@@ -1765,207 +2613,6 @@ export async function runCli(argv: string[]): Promise<number> {
           ? `Dry run: Chrome for Testing ${res.version} (${res.channel}, ${res.platform})\n  url: ${res.downloadUrl}\n  target: ${res.installDir}`
           : `OK: installed Chrome for Testing ${res.version} (${res.platform})\n  executable: ${res.executablePath}`;
         printOutput(jsonMode, res, text);
-        return 0;
-      }
-
-      if (sub === 'open') {
-        const url = positional[2];
-        if (!url) throw new Error('Usage: kuroko browser open <url>');
-        const res = await callDaemon<{ status: string; url: string; title: string }>(
-          paths,
-          'browser.open',
-          { url, cwd, profile },
-        );
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        const mode = String(res.meta?.mode ?? 'parked');
-        const lines = [
-          `[${res.status}] opened ${res.data?.url} (${res.data?.title || 'untitled'}) [profile=${String(res.meta?.profile ?? profile)} mode=${mode}]`,
-        ];
-        if (res.status === 'HUMAN_ACTION_REQUIRED') {
-          lines.push(
-            mode === 'headless'
-              ? 'Hint: browser mode=headless — ask user to run "kuroko browser watch --open" (and optionally "kuroko browser wait-human").'
-              : 'Hint: browser mode=parked — ask user to run "kuroko browser focus" (and optionally "kuroko browser wait-human").',
-          );
-        }
-        printOutput(jsonMode, res, lines.join('\n'));
-        return 0;
-      }
-
-      if (sub === 'snapshot') {
-        const res = await callDaemon<{ snap_id: string; untrusted_content: string }>(
-          paths,
-          'browser.snapshot',
-          { cwd, profile },
-        );
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        const mode = String(res.meta?.mode ?? 'parked');
-        const header = `[${res.status}] snap=${String(res.meta?.snap_id ?? '')} profile=${String(res.meta?.profile ?? '')} mode=${mode} url=${String(res.meta?.url ?? '')} redacted=${String(res.meta?.redacted_count ?? 0)}${res.meta?.auto_focused ? ' auto_focused=true' : ''}`;
-        const hint =
-          res.status === 'HUMAN_ACTION_REQUIRED'
-            ? mode === 'headless'
-              ? '\nHint: browser mode=headless — ask user to run "kuroko browser watch --open" (and optionally "kuroko browser wait-human").'
-              : '\nHint: browser mode=parked — ask user to run "kuroko browser focus" (and optionally "kuroko browser wait-human").'
-            : '';
-        printOutput(jsonMode, res, `${header}${hint}\n${res.data?.untrusted_content ?? ''}`);
-        return 0;
-      }
-
-      if (sub === 'screenshot') {
-        const res = await callDaemon<{
-          filePath: string;
-          snapId: string;
-          url: string;
-          redactedMasksApplied: number;
-          bytes: number;
-        }>(paths, 'browser.screenshot', {
-          cwd,
-          profile,
-          fullPage: getBoolFlag(flags, 'full-page'),
-          outputPath: getStringFlag(flags, 'out'),
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          `OK: saved secret-masked screenshot (${res.data?.bytes} bytes, masks=${res.data?.redactedMasksApplied}) -> ${res.data?.filePath}`,
-        );
-        return 0;
-      }
-
-      if (sub === 'tabs') {
-        const res = await callDaemon<{
-          tabs: Array<{ targetId: string; url: string; title: string; active: boolean }>;
-        }>(paths, 'browser.tabs', { cwd, profile });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        const tabs = res.data?.tabs ?? [];
-        const text = tabs
-          .map((t) => `${t.active ? '*' : ' '} ${t.targetId} | ${t.title || '(untitled)'} | ${t.url}`)
-          .join('\n');
-        printOutput(jsonMode, res, text || '(no open tabs)');
-        return 0;
-      }
-
-      if (sub === 'network') {
-        const res = await callDaemon<{
-          profile: string;
-          totalRecorded: number;
-          items: Array<{
-            method: string;
-            url: string;
-            resourceType: string;
-            status?: number;
-            failed?: boolean;
-            errorText?: string;
-            durationMs?: number;
-          }>;
-        }>(paths, 'browser.network', {
-          cwd,
-          profile,
-          limit: getNumberFlag(flags, 'limit'),
-          errorsOnly: getBoolFlag(flags, 'errors-only'),
-          filter: getStringFlag(flags, 'filter'),
-          clear: getBoolFlag(flags, 'clear'),
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        const items = res.data?.items ?? [];
-        const text =
-          items.length === 0
-            ? `(no matching network requests; total_recorded=${res.data?.totalRecorded ?? 0})`
-            : items
-                .map(
-                  (it) =>
-                    `${it.failed ? 'ERR' : String(it.status ?? '...').padStart(3)} ${it.method.padEnd(6)} [${it.resourceType}] ${it.url}${it.durationMs !== undefined ? ` (${it.durationMs}ms)` : ''}${it.errorText ? ` — ${it.errorText}` : ''}`,
-                )
-                .join('\n');
-        printOutput(jsonMode, res, text);
-        return 0;
-      }
-
-      if (sub === 'downloads') {
-        const res = await callDaemon<{
-          profile: string;
-          downloadsDir: string;
-          files: Array<{ name: string; bytes: number; modifiedAt: string }>;
-        }>(paths, 'browser.downloads', { cwd, profile });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        const files = res.data?.files ?? [];
-        const text =
-          files.length === 0
-            ? `(no downloaded files in ${res.data?.downloadsDir ?? 'downloads'})`
-            : files.map((f) => `- ${f.name} (${f.bytes} bytes, ${f.modifiedAt})`).join('\n');
-        printOutput(jsonMode, res, text);
-        return 0;
-      }
-
-      if (sub === 'switch-tab') {
-        const targetId = positional[2];
-        if (!targetId) throw new Error('Usage: kuroko browser switch-tab <targetId>');
-        const res = await callDaemon(paths, 'browser.switchTab', { targetId, cwd, profile });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(jsonMode, res, `Switched active tab to ${targetId}`);
-        return 0;
-      }
-
-      if (sub === 'focus') {
-        const res = await callDaemon<{ focused: boolean; mode: string }>(paths, 'browser.focus', {
-          cwd,
-          profile,
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          res.data?.focused
-            ? `Brought kuroko browser (${String(res.meta?.profile ?? profile)}) to foreground.`
-            : `Browser is running in headless mode. Run "kuroko browser watch" to view & interact via live stream.`,
-        );
-        return 0;
-      }
-
-      if (sub === 'watch') {
-        const ttl = getStringFlag(flags, 'ttl');
-        const res = await callDaemon<{
-          profile: string;
-          url: string;
-          port: number;
-          expiresAt: string;
-        }>(paths, 'browser.watch', { cwd, profile, ttl });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        if (getBoolFlag(flags, 'open') && res.data?.url) {
-          openUrlInHostBrowser(res.data.url);
-        }
-        printOutput(
-          jsonMode,
-          res,
-          `Live Screencast watch ready for profile "${res.data?.profile}" (expires ${res.data?.expiresAt}):\n${res.data?.url}`,
-        );
-        return 0;
-      }
-
-      if (sub === 'watch-stop') {
-        const res = await callDaemon<{ stopped: boolean }>(paths, 'browser.watchStop', {
-          cwd,
-          profile,
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          res.data?.stopped
-            ? `Stopped watch server for profile "${String(res.meta?.profile ?? profile)}".`
-            : 'No active watch server for that profile.',
-        );
         return 0;
       }
 
@@ -2004,260 +2651,19 @@ export async function runCli(argv: string[]): Promise<number> {
         return 0;
       }
 
-      if (sub === 'wait-human') {
-        const timeout = getStringFlag(flags, 'timeout') ?? '120s';
-        const pollMs = getNumberFlag(flags, 'poll-ms');
-        const res = await callDaemon<{
-          cleared: boolean;
-          autoHidden: boolean;
-          status: string;
-          url: string;
-          waitedMs: number;
-        }>(
-          paths,
-          'browser.waitHuman',
-          { cwd, profile, timeout, pollMs },
-          { timeoutMs: 310_000 },
-        );
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          `[${res.status}] human blocker cleared in ${res.data?.waitedMs}ms (auto_hidden=${res.data?.autoHidden}, url=${res.data?.url})`,
-        );
-        return 0;
-      }
-
-      if (sub === 'close') {
-        const res = await callDaemon<{ closed: boolean }>(paths, 'browser.close', { cwd, profile });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          res.data?.closed ? `Closed isolated browser for profile "${String(res.meta?.profile ?? profile)}"` : 'No running browser for that profile.',
-        );
-        return 0;
-      }
-
-      throw new Error(`Unknown browser subcommand: "${sub ?? ''}"`);
+      throw new Error(
+        `Browser subcommand "${sub ?? ''}" was consolidated in kuroko v1.0. Use "kuroko session <open|list|snap|read|close>", "kuroko exec <sess_id> --plan '...'", "kuroko read <url>", or "kuroko watch <sess_id>". (Kept under "kuroko browser": install | handoff | handoff-stop)`,
+      );
     }
 
-    // --- State-changing Actions: kuroko act ... ---
+    // --- Non-Browser State-changing Actions: kuroko act ... ---
     if (cmd === 'act') {
       const action = positional[1];
 
-      const psRefHint =
-        process.platform === 'win32'
-          ? ' (PowerShell note: quote \'@e1\' or pass e1 without \'@\' because @e1 is a splat operator)'
-          : '';
-
-      if (action === 'browser-click') {
-        const ref = positional[2];
-        if (!ref) {
-          throw new Error(
-            `Usage: kuroko act browser-click <@ref> [--snap <id>] [--expect "<label>"] [--host <host>]${psRefHint}`,
-          );
-        }
-        const res = await callDaemon<{ clicked: string; url: string }>(paths, 'act.browserClick', {
-          ref,
-          snapId: getStringFlag(flags, 'snap'),
-          expect: getStringFlag(flags, 'expect'),
-          host: getStringFlag(flags, 'host'),
-          cwd,
-          profile,
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(jsonMode, res, `OK: clicked ${res.data?.clicked} (now at ${res.data?.url})`);
-        return 0;
-      }
-
-      if (action === 'browser-type') {
-        const ref = positional[2];
-        const text = positional[3];
-        if (!ref || text === undefined) {
-          throw new Error(
-            `Usage: kuroko act browser-type <@ref> "<text>" [--no-clear] [--snap <id>]${psRefHint}`,
-          );
-        }
-        const res = await callDaemon<{ typedRef: string; length: number }>(paths, 'act.browserType', {
-          ref,
-          text,
-          clear: !getBoolFlag(flags, 'no-clear'),
-          snapId: getStringFlag(flags, 'snap'),
-          expect: getStringFlag(flags, 'expect'),
-          cwd,
-          profile,
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(jsonMode, res, `OK: typed ${res.data?.length} chars into ${res.data?.typedRef}`);
-        return 0;
-      }
-
-      if (action === 'browser-select') {
-        const ref = positional[2];
-        const value = positional[3];
-        if (!ref || value === undefined) {
-          throw new Error('Usage: kuroko act browser-select <@ref> "<value>" [--snap <id>]');
-        }
-        const res = await callDaemon<{ selectedRef: string; selectedValue: string }>(
-          paths,
-          'act.browserSelect',
-          {
-            ref,
-            value,
-            snapId: getStringFlag(flags, 'snap'),
-            cwd,
-            profile,
-          },
+      if (action && (action.startsWith('browser-') || action === 'vault-capture')) {
+        throw new Error(
+          `"kuroko act ${action}" was replaced in kuroko v1.0 by atomic batch execution. Open a Tab Lease with "kuroko session open [url] [--account <id>]" and execute steps via "kuroko exec <sess_id> --plan '[...]'" (supports click, type, select, press, scroll, wait, fill_secret, fill_totp, fill_form, upload, capture, read).`,
         );
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(jsonMode, res, `OK: selected "${res.data?.selectedValue}" on ${res.data?.selectedRef}`);
-        return 0;
-      }
-
-      if (action === 'browser-press') {
-        const key = positional[2] ?? 'Enter';
-        const res = await callDaemon<{ key: string }>(paths, 'act.browserPress', {
-          key,
-          cwd,
-          profile,
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(jsonMode, res, `OK: pressed ${res.data?.key}`);
-        return 0;
-      }
-
-      if (action === 'browser-scroll') {
-        const direction = positional[2] === 'up' ? 'up' : 'down';
-        const amount = getNumberFlag(flags, 'amount') ?? 600;
-        const res = await callDaemon(paths, 'act.browserScroll', {
-          direction,
-          amount,
-          cwd,
-          profile,
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(jsonMode, res, `OK: scrolled ${direction} by ${amount}px`);
-        return 0;
-      }
-
-      if (action === 'browser-wait') {
-        const res = await callDaemon<{ matched: boolean; waitedMs: number }>(paths, 'act.browserWait', {
-          ms: getNumberFlag(flags, 'ms'),
-          text: getStringFlag(flags, 'text'),
-          timeoutMs: getNumberFlag(flags, 'timeout'),
-          cwd,
-          profile,
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          res.data?.matched
-            ? `OK: wait condition satisfied in ${res.data.waitedMs}ms`
-            : `TIMEOUT: wait condition not matched after ${res.data?.waitedMs}ms`,
-        );
-        return res.data?.matched ? 0 : 1;
-      }
-
-      if (action === 'browser-fill-secret') {
-        const ref = positional[2];
-        if (!ref) {
-          throw new Error(
-            'Usage: kuroko act browser-fill-secret <@ref> --site <domain> --field <user|password> [--key <KEY>] [--create-if-missing]',
-          );
-        }
-        const res = await callDaemon<{ vaultKey: string; created: boolean; mask: string }>(
-          paths,
-          'act.browserFillSecret',
-          {
-            ref,
-            site: getStringFlag(flags, 'site'),
-            field: getStringFlag(flags, 'field') ?? 'password',
-            key: getStringFlag(flags, 'key'),
-            createIfMissing: getBoolFlag(flags, 'create-if-missing'),
-            snapId: getStringFlag(flags, 'snap'),
-            expect: getStringFlag(flags, 'expect'),
-            cwd,
-            profile,
-          },
-        );
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          `OK: blind-filled ${ref} from vault://${res.data?.vaultKey} (${res.data?.mask})${res.data?.created ? ' [newly generated]' : ''}`,
-        );
-        return 0;
-      }
-
-      if (action === 'browser-fill-totp') {
-        const ref = positional[2];
-        if (!ref) {
-          throw new Error(
-            `Usage: kuroko act browser-fill-totp <@ref> --site <domain> [--key <KEY>] [--snap <id>]${psRefHint}`,
-          );
-        }
-        const res = await callDaemon<{ vaultKey: string; digits: number; remainingSeconds: number }>(
-          paths,
-          'act.browserFillTotp',
-          {
-            ref,
-            site: getStringFlag(flags, 'site'),
-            key: getStringFlag(flags, 'key'),
-            snapId: getStringFlag(flags, 'snap'),
-            expect: getStringFlag(flags, 'expect'),
-            cwd,
-            profile,
-          },
-        );
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          `OK: blind-filled ${res.data?.digits}-digit TOTP into ${ref} from vault://${res.data?.vaultKey} (valid for ${res.data?.remainingSeconds}s)`,
-        );
-        return 0;
-      }
-
-      if (action === 'browser-upload') {
-        const ref = positional[2];
-        const file = getStringFlag(flags, 'file');
-        if (!ref || !file) {
-          throw new Error(
-            `Usage: kuroko act browser-upload <@ref> --file <path> [--snap <id>]${psRefHint}`,
-          );
-        }
-        const res = await callDaemon<{ uploadedRef: string; filename: string; bytes: number }>(
-          paths,
-          'act.browserUpload',
-          {
-            ref,
-            file,
-            snapId: getStringFlag(flags, 'snap'),
-            expect: getStringFlag(flags, 'expect'),
-            cwd,
-            profile,
-          },
-        );
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          `OK: attached ${res.data?.filename} (${res.data?.bytes} bytes) to ${res.data?.uploadedRef}`,
-        );
-        return 0;
       }
 
       if (action === 'vault-capture-download') {
@@ -2286,40 +2692,6 @@ export async function runCli(argv: string[]): Promise<number> {
           jsonMode,
           res,
           `OK: stored download "${res.data?.filename}" (${res.data?.bytes} bytes) into vault://${res.data?.vaultKey} (mask=${res.data?.mask}, shredded=${res.data?.shredded})`,
-        );
-        return 0;
-      }
-
-      if (action === 'vault-capture') {
-        const asKey = getStringFlag(flags, 'as');
-        const fromRef = getStringFlag(flags, 'from');
-        const clickCopyRef = getStringFlag(flags, 'click-copy');
-        if (!asKey || (!fromRef && !clickCopyRef)) {
-          throw new Error(
-            'Usage: kuroko act vault-capture (--from <@ref> | --click-copy <@ref>) --as <KEY_NAME>',
-          );
-        }
-        const res = await callDaemon<{
-          vaultKey: string;
-          mode: string;
-          mask: string;
-          length: number;
-        }>(paths, 'act.vaultCapture', {
-          asKey,
-          fromRef,
-          clickCopyRef,
-          snapId: getStringFlag(flags, 'snap'),
-          expect: getStringFlag(flags, 'expect'),
-          timeoutMs: getNumberFlag(flags, 'timeout'),
-          cwd,
-          profile,
-        });
-        assertIpcOk(res, jsonMode);
-        if (!res.ok) return 1;
-        printOutput(
-          jsonMode,
-          res,
-          `OK: stored as vault://${res.data?.vaultKey} (mode=${res.data?.mode}, mask=${res.data?.mask})`,
         );
         return 0;
       }
@@ -2407,19 +2779,31 @@ export async function runCli(argv: string[]): Promise<number> {
         const connector = positional[2];
         const apiAction = positional[3];
         if (!connector || !apiAction) {
-          throw new Error('Usage: kuroko act api <connector> <action> [--<param> <val>...]');
+          throw new Error('Usage: kuroko act api <connector> <action> [--<param> <val>...] [--no-wait]');
         }
+        const noWait = getBoolFlag(flags, 'no-wait');
+        const approvalTimeout = getStringFlag(flags, 'approval-timeout');
         const apiArgs: Record<string, unknown> = {};
         for (const [k, v] of Object.entries(flags)) {
-          if (k === 'json' || k === 'profile') continue;
+          if (k === 'json' || k === 'profile' || k === 'no-wait' || k === 'approval-timeout') continue;
           apiArgs[k] = v;
         }
-        const res = await callDaemon<{ untrusted_content?: string }>(paths, 'act.connectorExec', {
-          connector,
-          action: apiAction,
-          args: apiArgs,
-          cwd,
-        });
+        const waitBudgetMs = noWait
+          ? 60_000
+          : Math.max(180_000, (approvalTimeout ? parseDurationMs(approvalTimeout) : 120_000) + 30_000);
+        const res = await callDaemon<{ untrusted_content?: string }>(
+          paths,
+          'act.connectorExec',
+          {
+            connector,
+            action: apiAction,
+            args: apiArgs,
+            noWait,
+            approvalTimeout,
+            cwd,
+          },
+          { timeoutMs: waitBudgetMs },
+        );
         assertIpcOk(res, jsonMode);
         if (!res.ok) return 1;
         printOutput(jsonMode, res, res.data?.untrusted_content ?? '');

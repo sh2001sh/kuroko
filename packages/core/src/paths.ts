@@ -21,6 +21,9 @@ export interface KurokoPaths {
   trustStoreFile: string;
   policyLockFile: string;
   accountsFile: string;
+  agentsFile: string;
+  distillDraftsDir: string;
+  macrosDir: string;
   vaultFile: string;
   vaultKeyFile: string;
 }
@@ -61,6 +64,9 @@ export function getKurokoPaths(homeOverride?: string): KurokoPaths {
     trustStoreFile: path.join(home, 'trusted-projects.json'),
     policyLockFile: path.join(home, '.policy-lock.json'),
     accountsFile: path.join(home, 'accounts.json'),
+    agentsFile: path.join(home, 'agents.json'),
+    distillDraftsDir: path.join(home, 'distill-drafts'),
+    macrosDir: path.join(home, 'macros'),
     vaultFile: path.join(home, 'vault.enc.json'),
     vaultKeyFile: path.join(home, '.vault-master.key'),
   };
@@ -76,6 +82,8 @@ export function ensureKurokoDirs(paths: KurokoPaths): void {
     paths.pluginsDir,
     paths.contextsDir,
     paths.sitesDir,
+    paths.distillDraftsDir,
+    paths.macrosDir,
   ];
   for (const dir of dirs) {
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

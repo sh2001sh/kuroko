@@ -51,8 +51,9 @@ function callRpc(
   method: string,
   params: Record<string, unknown> = {},
   adminToken?: string,
+  agentToken?: string,
 ): Promise<IpcResponse> {
-  const req = createIpcRequest(method, params, adminToken);
+  const req = createIpcRequest(method, params, adminToken, agentToken);
   return sendRawIpc(socketPath, encodeNdjson(req));
 }
 
@@ -136,6 +137,18 @@ describe('@kuroko/daemon IPC control-plane matrix & DashboardUiServer HTTP secur
         ['ui.start', { ttl: '5m' }],
         ['ui.stop', {}],
         ['daemon.stop', {}],
+        ['agent.create', { id: 'rogue-agent' }],
+        ['agent.rotateToken', { id: 'rogue-agent' }],
+        ['agent.pause', { id: 'rogue-agent' }],
+        ['agent.resume', { id: 'rogue-agent' }],
+        ['agent.grant', { agentId: 'rogue-agent', accountId: 'gh', permission: 'autonomous' }],
+        ['agent.setDefaultPermission', { id: 'rogue-agent', permission: 'autonomous' }],
+        ['agent.revoke', { id: 'rogue-agent' }],
+        ['approval.approve', { id: 'apr_fake' }],
+        ['approval.deny', { id: 'apr_fake' }],
+        ['distill.approveDraft', { name: 'fake-draft' }],
+        ['distill.discardDraft', { name: 'fake-draft' }],
+        ['distill.deleteMacro', { name: 'fake-macro' }],
       ];
 
       for (const [method, params] of privilegedCalls) {
@@ -314,6 +327,186 @@ describe('@kuroko/daemon IPC control-plane matrix & DashboardUiServer HTTP secur
       const auditJson = JSON.parse(auditBlocked.body) as { entries: Array<{ status: string }> };
       assert.ok(auditJson.entries.length >= 1);
       assert.ok(auditJson.entries.every((e) => e.status === 'blocked'));
+
+      // 6. v1.0 Multi-Agent Token Auth, 4-tier Agent×Account Matrix, Single-Agent Kill-Switch,
+      //    Async ApprovalQueue, and AI Control Tower HTTP APIs (/api/agents, /api/approvals, /api/sessions, /api/distill)
+      // 6a. Create two agents via UI Control Tower API
+      const createReaderRes = await rawHttp({
+        port: uiInfo.port,
+        method: 'POST',
+        path: '/api/agents/create',
+        headers: authHeaders,
+        body: JSON.stringify({ id: 'agent-reader', label: 'Reader Bot', defaultPermission: 'read-only' }),
+      });
+      assert.equal(createReaderRes.status, 200, createReaderRes.body);
+      const readerToken = (JSON.parse(createReaderRes.body) as { token: string }).token;
+      assert.ok(readerToken.startsWith('krk_ag_'));
+
+      const createApproverRes = await rawHttp({
+        port: uiInfo.port,
+        method: 'POST',
+        path: '/api/agents/create',
+        headers: authHeaders,
+        body: JSON.stringify({ id: 'agent-approver', label: 'Approver Bot', defaultPermission: 'require-approval' }),
+      });
+      assert.equal(createApproverRes.status, 200, createApproverRes.body);
+      const approverToken = (JSON.parse(createApproverRes.body) as { token: string }).token;
+
+      // 6b. Invalid token rejected with AGENT_AUTH_REQUIRED; anonymous caller downgraded on registered account!
+      const badAgentTok = await callRpc(paths.socketPath, 'capabilities.get', {}, undefined, 'krk_ag_invalid_token');
+      assert.equal(badAgentTok.ok, false);
+      assert.equal(badAgentTok.status, 'AGENT_AUTH_REQUIRED');
+
+      const anonOpen = await callRpc(paths.socketPath, 'account.open', { id: 'ui-gh' });
+      assert.equal(anonOpen.ok, false);
+      assert.equal(anonOpen.status, 'AGENT_AUTH_REQUIRED');
+
+      // 6c. agent-reader sees effective permission=read-only on autonomous ui-gh; writes are blocked!
+      const readerCaps = await callRpc(paths.socketPath, 'capabilities.get', {}, undefined, readerToken);
+      assert.equal(readerCaps.ok, true);
+      const readerGh = (readerCaps.data as { accounts: Array<{ id: string; permission: string }> }).accounts.find(
+        (a) => a.id === 'ui-gh',
+      );
+      assert.equal(readerGh?.permission, 'read-only');
+      const readerWrite = await callRpc(
+        paths.socketPath,
+        'act.browserClick',
+        { profile: 'acct-ui-gh' },
+        undefined,
+        readerToken,
+      );
+      assert.equal(readerWrite.status, 'BLOCKED_BY_POLICY');
+
+      // 6d. agent-approver has require-approval on ui-gh -> --no-wait returns PENDING_APPROVAL and appears in /api/approvals!
+      const pendingWrite = await callRpc(
+        paths.socketPath,
+        'act.browserClick',
+        { profile: 'acct-ui-gh', noWait: true },
+        undefined,
+        approverToken,
+      );
+      assert.equal(pendingWrite.ok, false);
+      assert.equal(pendingWrite.status, 'PENDING_APPROVAL');
+      const pendingId = (pendingWrite.data as { approval: { id: string } }).approval.id;
+      assert.ok(pendingId.startsWith('apr_'));
+
+      const uiApprovalsRes = await rawHttp({
+        port: uiInfo.port,
+        method: 'GET',
+        path: '/api/approvals',
+        headers: authHeaders,
+      });
+      assert.equal(uiApprovalsRes.status, 200);
+      assert.ok(uiApprovalsRes.body.includes(pendingId));
+
+      // Deny via UI Control Tower endpoint
+      const denyRes = await rawHttp({
+        port: uiInfo.port,
+        method: 'POST',
+        path: '/api/approvals/deny',
+        headers: authHeaders,
+        body: JSON.stringify({ id: pendingId, reason: 'Denied from test' }),
+      });
+      assert.equal(denyRes.status, 200, denyRes.body);
+
+      // 6e. Blocking approval flow: agent calls act.connectorExec, waits while human approves via /api/approvals/approve!
+      // Set a dummy key so connector execution is attempted after approval (or fails on missing param rather than BLOCKED)
+      const blockingPromise = callRpc(
+        paths.socketPath,
+        'act.connectorExec',
+        { connector: 'github-api', action: 'create-issue', args: {}, approvalTimeout: '5s' },
+        undefined,
+        approverToken,
+      );
+      // Poll /api/approvals until the new pending request shows up
+      let blockingId = '';
+      for (let i = 0; i < 20; i++) {
+        const lr = await rawHttp({ port: uiInfo.port, method: 'GET', path: '/api/approvals', headers: authHeaders });
+        const parsed = JSON.parse(lr.body) as { pending: Array<{ id: string }> };
+        if (parsed.pending.length > 0) {
+          blockingId = parsed.pending[0]!.id;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(blockingId, 'Expected blocking approval request to appear in /api/approvals');
+      const approveUiRes = await rawHttp({
+        port: uiInfo.port,
+        method: 'POST',
+        path: '/api/approvals/approve',
+        headers: authHeaders,
+        body: JSON.stringify({ id: blockingId }),
+      });
+      assert.equal(approveUiRes.status, 200);
+      const blockingDone = await blockingPromise;
+      // Past approval gate! (It will either run or return ERROR on missing owner/repo, NEVER BLOCKED_BY_POLICY!)
+      assert.notEqual(blockingDone.status, 'BLOCKED_BY_POLICY');
+
+      // 6f. Single-Agent Kill-Switch pauses ONLY agent-reader while agent-approver remains active!
+      const pauseReader = await rawHttp({
+        port: uiInfo.port,
+        method: 'POST',
+        path: '/api/agents/pause',
+        headers: authHeaders,
+        body: JSON.stringify({ id: 'agent-reader', paused: true }),
+      });
+      assert.equal(pauseReader.status, 200);
+      const pausedReaderCall = await callRpc(paths.socketPath, 'browser.tabs', {}, undefined, readerToken);
+      assert.equal(pausedReaderCall.status, 'BLOCKED_BY_POLICY');
+      const stillActiveApprover = await callRpc(paths.socketPath, 'capabilities.get', {}, undefined, approverToken);
+      assert.equal(stillActiveApprover.ok, true);
+
+      // 6g. /api/agents/grant, /api/sessions, /api/distill all return 200 cleanly
+      assert.equal(
+        (
+          await rawHttp({
+            port: uiInfo.port,
+            method: 'POST',
+            path: '/api/agents/grant',
+            headers: authHeaders,
+            body: JSON.stringify({ agentId: 'agent-reader', accountId: 'ui-gh', permission: 'paused' }),
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (await rawHttp({ port: uiInfo.port, method: 'GET', path: '/api/agents', headers: authHeaders })).status,
+        200,
+      );
+      assert.equal(
+        (await rawHttp({ port: uiInfo.port, method: 'GET', path: '/api/sessions', headers: authHeaders })).status,
+        200,
+      );
+      assert.equal(
+        (await rawHttp({ port: uiInfo.port, method: 'GET', path: '/api/distill', headers: authHeaders })).status,
+        200,
+      );
+
+      // Revoke test agents cleanly
+      assert.equal(
+        (
+          await rawHttp({
+            port: uiInfo.port,
+            method: 'POST',
+            path: '/api/agents/delete',
+            headers: authHeaders,
+            body: JSON.stringify({ id: 'agent-reader' }),
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await rawHttp({
+            port: uiInfo.port,
+            method: 'POST',
+            path: '/api/agents/delete',
+            headers: authHeaders,
+            body: JSON.stringify({ id: 'agent-approver' }),
+          })
+        ).status,
+        200,
+      );
 
       // Stop UI cleanly
       assert.equal((await callRpc(paths.socketPath, 'ui.stop', {}, adminToken)).ok, true);

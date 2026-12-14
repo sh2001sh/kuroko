@@ -19,8 +19,9 @@ function sendRawOnce(
   params: Record<string, unknown>,
   timeoutMs = 30_000,
   adminToken?: string,
+  agentToken?: string,
 ): Promise<IpcResponse> {
-  const req = createIpcRequest(method, params, adminToken);
+  const req = createIpcRequest(method, params, adminToken, agentToken);
 
   return new Promise<IpcResponse>((resolve, reject) => {
     const socket = net.createConnection(socketPath);
@@ -113,9 +114,14 @@ export async function callDaemon<T = Record<string, unknown>>(
   paths: KurokoPaths,
   method: string,
   params: Record<string, unknown> = {},
-  options: { autoStart?: boolean; timeoutMs?: number; adminToken?: string } = {},
+  options: { autoStart?: boolean; timeoutMs?: number; adminToken?: string; agentToken?: string } = {},
 ): Promise<IpcResponse<T>> {
   const autoStart = options.autoStart ?? true;
+  const resolvedAgentToken =
+    options.agentToken ??
+    (process.env.KUROKO_AGENT_TOKEN && process.env.KUROKO_AGENT_TOKEN.trim()
+      ? process.env.KUROKO_AGENT_TOKEN.trim()
+      : undefined);
   try {
     return (await sendRawOnce(
       paths.socketPath,
@@ -123,6 +129,7 @@ export async function callDaemon<T = Record<string, unknown>>(
       params,
       options.timeoutMs ?? 30_000,
       options.adminToken,
+      resolvedAgentToken,
     )) as IpcResponse<T>;
   } catch (err) {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -134,6 +141,7 @@ export async function callDaemon<T = Record<string, unknown>>(
         params,
         options.timeoutMs ?? 30_000,
         options.adminToken,
+        resolvedAgentToken,
       )) as IpcResponse<T>;
     }
     throw err;

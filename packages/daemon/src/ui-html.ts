@@ -998,6 +998,11 @@ export function buildDashboardHtml(token: string): string {
     <span data-i18n="dockVault">卡带与凭据</span>
   </button>
   <span class="dock-sep"></span>
+  <button class="dock-btn" data-open-drawer="drawer-tower" type="button">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2L2 7l10 5 10-5-10-5z"/><path d="M2 17l10 5 10-5"/><path d="M2 12l10 5 10-5"/></svg>
+    <span>AI 控制塔</span>
+    <span class="dock-badge" id="dock-tower-badge">0</span>
+  </button>
   <button class="dock-btn" data-open-drawer="drawer-harness" type="button">
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
     <span data-i18n="dockHarness">接入</span>
@@ -1012,6 +1017,72 @@ export function buildDashboardHtml(token: string): string {
     <span data-i18n="dockSettings">护栏与设置</span>
   </button>
 </nav>
+
+<!-- ===== DRAWER 0: AI CONTROL TOWER (Approvals, Sessions, Agents & Matrix, Distill Review) ===== -->
+<div class="drawer-backdrop" id="drawer-tower">
+  <div class="drawer-panel wide">
+    <div class="drawer-head">
+      <div class="drawer-title">AI 控制塔 · Control Tower</div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <button class="btn sm" id="btn-tower-refresh" type="button">刷新</button>
+        <button class="btn ghost sm" type="button" data-close-drawer="drawer-tower">✕</button>
+      </div>
+    </div>
+    <div class="drawer-body">
+      <div class="segmented" id="tower-tabs" style="align-self:flex-start;">
+        <button class="seg active" data-tower-tab="approvals" type="button">审批队列 (<span id="tower-cnt-approvals">0</span>)</button>
+        <button class="seg" data-tower-tab="sessions" type="button">活跃租约 (<span id="tower-cnt-sessions">0</span>)</button>
+        <button class="seg" data-tower-tab="agents" type="button">Agent 权限矩阵 (<span id="tower-cnt-agents">0</span>)</button>
+        <button class="seg" data-tower-tab="distill" type="button">能力蒸馏审核 (<span id="tower-cnt-distill">0</span>)</button>
+      </div>
+
+      <!-- Tab 1: Approval Inbox -->
+      <div id="tower-pane-approvals" style="display:flex;flex-direction:column;gap:12px;">
+        <div id="tower-approvals-pending" style="display:flex;flex-direction:column;gap:10px;"></div>
+        <div class="card card-pad">
+          <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:8px;">最近审批记录</div>
+          <div id="tower-approvals-history" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Active Agent Sessions & Tab Leases -->
+      <div id="tower-pane-sessions" style="display:none;flex-direction:column;gap:10px;">
+        <div id="tower-sessions-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+      </div>
+
+      <!-- Tab 3: Agents & Agent x Account Permission Matrix -->
+      <div id="tower-pane-agents" style="display:none;flex-direction:column;gap:12px;">
+        <div class="card card-pad" style="display:flex;flex-direction:column;gap:10px;">
+          <div style="font-size:13px;font-weight:600;">签发新 Agent Token（KUROKO_AGENT_TOKEN）</div>
+          <div class="rack-grid-3">
+            <input type="text" id="tower-agent-id" placeholder="agent id (如 research-bot)" />
+            <input type="text" id="tower-agent-label" placeholder="显示名称 (可选)" />
+            <select id="tower-agent-default-perm">
+              <option value="read-only">默认：仅只读</option>
+              <option value="require-approval">默认：写操作需审批</option>
+              <option value="autonomous">默认：完全放权</option>
+              <option value="paused">默认：已封存</option>
+            </select>
+          </div>
+          <div style="display:flex;justify-content:flex-end;">
+            <button class="btn primary sm" id="btn-tower-agent-create" type="button">+ 创建并签发 Token</button>
+          </div>
+          <div id="tower-agent-token-box" class="code-box" style="display:none;user-select:all;"></div>
+        </div>
+        <div id="tower-agents-list" style="display:flex;flex-direction:column;gap:10px;"></div>
+      </div>
+
+      <!-- Tab 4: Distill Review Queue -->
+      <div id="tower-pane-distill" style="display:none;flex-direction:column;gap:12px;">
+        <div id="tower-distill-drafts" style="display:flex;flex-direction:column;gap:10px;"></div>
+        <div class="card card-pad">
+          <div style="font-size:12px;font-weight:600;color:var(--text-secondary);margin-bottom:8px;">已保存确定性 Macro</div>
+          <div id="tower-distill-macros" style="display:flex;flex-direction:column;gap:6px;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
 
 <!-- ===== DRAWER 1: ACCOUNT BAY INSPECTOR & EDITOR ===== -->
 <div class="drawer-backdrop" id="drawer-account">
@@ -2843,16 +2914,206 @@ export function buildDashboardHtml(token: string): string {
       clearTimeout(sseDebounce);
       sseDebounce = setTimeout(() => { loadAllWarehouse(); }, 280);
     });
+    es.addEventListener('approval', (ev) => {
+      try {
+        const msg = JSON.parse(ev.data || '{}');
+        if (msg.kind === 'created' && msg.approval) {
+          showToast('待审批写操作: ' + msg.approval.agentId + ' -> ' + msg.approval.summary);
+        }
+      } catch {}
+      void loadTowerData();
+    });
     es.onerror = () => { sseConnected = false; renderKillSwitch(cachedAgentPaused, false); };
   }
+
+  // ===== AI Control Tower (v1.0.0) =====
+  let activeTowerTab = 'approvals';
+  async function loadTowerData() {
+    try {
+      const [apr, sess, ag, dist] = await Promise.all([
+        api('/api/approvals?all=1'),
+        api('/api/sessions'),
+        api('/api/agents'),
+        api('/api/distill'),
+      ]);
+      const pending = apr.pending || [];
+      const recent = apr.recent || [];
+      const leases = sess.leases || [];
+      const agents = ag.agents || [];
+      const accts = ag.accounts || [];
+      const drafts = dist.drafts || [];
+      const macros = dist.macros || [];
+
+      const badgeEl = document.getElementById('dock-tower-badge');
+      if (badgeEl) {
+        badgeEl.textContent = String(pending.length > 0 ? pending.length : leases.length);
+        badgeEl.style.background = pending.length > 0 ? 'var(--red)' : '';
+        badgeEl.style.color = pending.length > 0 ? '#fff' : '';
+      }
+      const setTxt = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = String(v); };
+      setTxt('tower-cnt-approvals', pending.length);
+      setTxt('tower-cnt-sessions', leases.length);
+      setTxt('tower-cnt-agents', agents.length);
+      setTxt('tower-cnt-distill', drafts.length);
+
+      // 1. Approvals
+      const pendEl = document.getElementById('tower-approvals-pending');
+      if (pendEl) {
+        pendEl.innerHTML = pending.length === 0
+          ? '<div class="card card-pad" style="color:var(--text-tertiary);font-size:12.5px;">暂无等待审批的高危写操作</div>'
+          : pending.map((p) => '<div class="card card-pad" style="display:flex;flex-direction:column;gap:8px;border-color:var(--red);">'
+              + '<div style="display:flex;justify-content:space-between;align-items:center;">'
+              + '<strong>' + esc(p.agentId) + ' · ' + esc(p.action) + '</strong>'
+              + '<span class="mono" style="font-size:11px;color:var(--text-tertiary);">' + esc(p.id) + '</span></div>'
+              + '<div style="font-size:12.5px;">' + esc(p.summary) + '</div>'
+              + (p.preview ? '<pre class="code-box" style="margin:0;white-space:pre-wrap;">' + esc(p.preview) + '</pre>' : '')
+              + '<div style="display:flex;gap:8px;justify-content:flex-end;">'
+              + '<button class="btn danger sm" data-apr-deny="' + esc(p.id) + '" type="button">拒绝</button>'
+              + '<button class="btn primary sm" data-apr-ok="' + esc(p.id) + '" type="button">批准放行</button>'
+              + '</div></div>').join('');
+      }
+      const histEl = document.getElementById('tower-approvals-history');
+      if (histEl) {
+        histEl.innerHTML = recent.length === 0
+          ? '<div style="font-size:12px;color:var(--text-tertiary);">暂无历史记录</div>'
+          : recent.slice(0, 10).map((r) => '<div style="display:flex;justify-content:space-between;font-size:12px;">'
+              + '<span>[' + esc(r.status) + '] ' + esc(r.agentId) + ' · ' + esc(r.summary) + '</span>'
+              + '<span class="mono" style="color:var(--text-tertiary);">' + esc(r.id) + '</span></div>').join('');
+      }
+
+      // 2. Active Tab Leases
+      const sessEl = document.getElementById('tower-sessions-list');
+      if (sessEl) {
+        sessEl.innerHTML = leases.length === 0
+          ? '<div class="card card-pad" style="color:var(--text-tertiary);font-size:12.5px;">当前没有活跃的 AI Tab 租约</div>'
+          : leases.map((l) => '<div class="card card-pad" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">'
+              + '<div style="min-width:0;">'
+              + '<div style="font-weight:600;font-size:13px;">' + esc(l.ownerAgentId) + ' · ' + esc(l.accountId || l.profile) + ' <span class="mono" style="font-size:11px;color:var(--text-tertiary);">[' + esc(l.engine) + ']</span></div>'
+              + '<div class="mono" style="font-size:11px;color:var(--text-secondary);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(l.leaseId) + ' · ' + esc(l.url) + '</div>'
+              + '</div>'
+              + '<div style="display:flex;gap:6px;flex-shrink:0;">'
+              + (l.engine === 'chromium' ? '<button class="btn sm" data-lease-watch="' + esc(l.leaseId) + '" type="button">观战</button>' : '')
+              + '<button class="btn danger sm" data-lease-close="' + esc(l.leaseId) + '" type="button">释放</button>'
+              + '</div></div>').join('');
+      }
+
+      // 3. Agents & Matrix
+      const agEl = document.getElementById('tower-agents-list');
+      if (agEl) {
+        agEl.innerHTML = agents.length === 0
+          ? '<div class="card card-pad" style="color:var(--text-tertiary);font-size:12.5px;">尚未注册专属 Agent（单机默认零摩擦模式；创建首个 Agent 后自动启用 Token 防冒充鉴权）</div>'
+          : agents.map((a) => {
+              const matrixRows = accts.map((acct) => {
+                const cur = (a.accountPermissions && a.accountPermissions[acct.id]) || 'default';
+                const opts = ['default', 'autonomous', 'require-approval', 'read-only', 'paused']
+                  .map((v) => '<option value="' + v + '"' + (cur === v ? ' selected' : '') + '>' + v + '</option>').join('');
+                return '<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;padding:3px 0;">'
+                  + '<span>' + esc(acct.label) + ' <span class="mono" style="color:var(--text-tertiary);">(' + esc(acct.id) + ')</span></span>'
+                  + '<select data-matrix-agent="' + esc(a.id) + '" data-matrix-acct="' + esc(acct.id) + '" style="padding:3px 8px;font-size:11.5px;">' + opts + '</select>'
+                  + '</div>';
+              }).join('');
+              return '<div class="card card-pad" style="display:flex;flex-direction:column;gap:8px;">'
+                + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">'
+                + '<div><strong>' + esc(a.label) + '</strong> <span class="mono" style="font-size:11px;color:var(--text-tertiary);">' + esc(a.id) + ' · ' + esc(a.tokenPrefix) + (a.paused ? ' · PAUSED' : '') + '</span></div>'
+                + '<div style="display:flex;gap:6px;">'
+                + '<button class="btn sm" data-ag-pause="' + esc(a.id) + '" data-ag-paused="' + (a.paused ? '1' : '0') + '" type="button">' + (a.paused ? '恢复' : '熔断') + '</button>'
+                + '<button class="btn sm" data-ag-rotate="' + esc(a.id) + '" type="button">轮换 Token</button>'
+                + '<button class="btn danger sm" data-ag-del="' + esc(a.id) + '" type="button">吊销</button>'
+                + '</div></div>'
+                + (accts.length > 0 ? '<div style="border-top:1px solid var(--hairline);padding-top:6px;">' + matrixRows + '</div>' : '')
+                + '</div>';
+            }).join('');
+      }
+
+      // 4. Distill Review
+      const draftEl = document.getElementById('tower-distill-drafts');
+      if (draftEl) {
+        draftEl.innerHTML = drafts.length === 0
+          ? '<div class="card card-pad" style="color:var(--text-tertiary);font-size:12.5px;">暂无待审核的 Web-to-API 蒸馏草稿</div>'
+          : drafts.map((d) => '<div class="card card-pad" style="display:flex;justify-content:space-between;align-items:center;gap:10px;">'
+              + '<div><strong>' + esc(d.name) + '</strong><div class="mono" style="font-size:11px;color:var(--text-tertiary);">' + esc(d.summary) + ' · by ' + esc(d.createdByAgent) + '</div></div>'
+              + '<div style="display:flex;gap:6px;">'
+              + '<button class="btn primary sm" data-distill-ok="' + esc(d.name) + '" type="button">审核上架插件</button>'
+              + '<button class="btn danger sm" data-distill-del="' + esc(d.name) + '" type="button">丢弃</button>'
+              + '</div></div>').join('');
+      }
+      const macroEl = document.getElementById('tower-distill-macros');
+      if (macroEl) {
+        macroEl.innerHTML = macros.length === 0
+          ? '<div style="font-size:12px;color:var(--text-tertiary);">暂无已录制 Macro</div>'
+          : macros.map((m) => '<div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;">'
+              + '<span><strong>' + esc(m.name) + '</strong> (' + m.stepCount + ' steps)</span>'
+              + '<button class="btn ghost sm" data-macro-del="' + esc(m.name) + '" type="button">删除</button>'
+              + '</div>').join('');
+      }
+    } catch {}
+  }
+
+  document.getElementById('btn-tower-refresh')?.addEventListener('click', () => void loadTowerData());
+  document.getElementById('tower-tabs')?.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-tower-tab]');
+    if (!btn) return;
+    activeTowerTab = btn.dataset.towerTab;
+    document.querySelectorAll('#tower-tabs .seg').forEach((b) => b.classList.toggle('active', b === btn));
+    ['approvals', 'sessions', 'agents', 'distill'].forEach((t) => {
+      const pane = document.getElementById('tower-pane-' + t);
+      if (pane) pane.style.display = t === activeTowerTab ? 'flex' : 'none';
+    });
+  });
+  document.getElementById('btn-tower-agent-create')?.addEventListener('click', async () => {
+    const id = document.getElementById('tower-agent-id').value.trim();
+    const label = document.getElementById('tower-agent-label').value.trim();
+    const defaultPermission = document.getElementById('tower-agent-default-perm').value;
+    if (!id) return;
+    try {
+      const r = await api('/api/agents/create', 'POST', { id, label: label || undefined, defaultPermission });
+      const box = document.getElementById('tower-agent-token-box');
+      if (box) { box.style.display = 'block'; box.textContent = 'KUROKO_AGENT_TOKEN=' + r.token + '  (仅展示一次，请立即复制)'; }
+      document.getElementById('tower-agent-id').value = '';
+      showToast('Agent Token 已签发');
+      await loadTowerData();
+    } catch (err) { showToast(err.message, true); }
+  });
+  document.getElementById('drawer-tower')?.addEventListener('click', async (e) => {
+    const okBtn = e.target.closest('button[data-apr-ok]');
+    if (okBtn) { try { await api('/api/approvals/approve', 'POST', { id: okBtn.dataset.aprOk }); showToast('已批准'); await loadTowerData(); } catch (err) { showToast(err.message, true); } return; }
+    const denyBtn = e.target.closest('button[data-apr-deny]');
+    if (denyBtn) { try { await api('/api/approvals/deny', 'POST', { id: denyBtn.dataset.aprDeny }); showToast('已拒绝'); await loadTowerData(); } catch (err) { showToast(err.message, true); } return; }
+    const watchBtn = e.target.closest('button[data-lease-watch]');
+    if (watchBtn) { try { const r = await api('/api/sessions/watch', 'POST', { leaseId: watchBtn.dataset.leaseWatch }); if (r.watch?.url) window.open(r.watch.url, '_blank'); } catch (err) { showToast(err.message, true); } return; }
+    const closeBtn = e.target.closest('button[data-lease-close]');
+    if (closeBtn) { try { await api('/api/sessions/close', 'POST', { leaseId: closeBtn.dataset.leaseClose }); showToast('已释放租约'); await loadTowerData(); } catch (err) { showToast(err.message, true); } return; }
+    const pauseBtn = e.target.closest('button[data-ag-pause]');
+    if (pauseBtn) { try { await api('/api/agents/pause', 'POST', { id: pauseBtn.dataset.agPause, paused: pauseBtn.dataset.agPaused !== '1' }); await loadTowerData(); } catch (err) { showToast(err.message, true); } return; }
+    const rotBtn = e.target.closest('button[data-ag-rotate]');
+    if (rotBtn) { try { const r = await api('/api/agents/rotate', 'POST', { id: rotBtn.dataset.agRotate }); const box = document.getElementById('tower-agent-token-box'); if (box) { box.style.display = 'block'; box.textContent = 'NEW KUROKO_AGENT_TOKEN=' + r.token; } showToast('Token 已轮换'); await loadTowerData(); } catch (err) { showToast(err.message, true); } return; }
+    const delAg = e.target.closest('button[data-ag-del]');
+    if (delAg) { try { await api('/api/agents/delete', 'POST', { id: delAg.dataset.agDel }); showToast('Agent 已吊销'); await loadTowerData(); } catch (err) { showToast(err.message, true); } return; }
+    const okDist = e.target.closest('button[data-distill-ok]');
+    if (okDist) { try { await api('/api/distill/approve', 'POST', { name: okDist.dataset.distillOk }); showToast('已上架为正式 YAML 插件'); await loadTowerData(); await loadAllWarehouse(); } catch (err) { showToast(err.message, true); } return; }
+    const delDist = e.target.closest('button[data-distill-del]');
+    if (delDist) { try { await api('/api/distill/discard', 'POST', { name: delDist.dataset.distillDel }); await loadTowerData(); } catch (err) { showToast(err.message, true); } return; }
+    const delMacro = e.target.closest('button[data-macro-del]');
+    if (delMacro) { try { await api('/api/distill/delete-macro', 'POST', { name: delMacro.dataset.macroDel }); await loadTowerData(); } catch (err) { showToast(err.message, true); } return; }
+  });
+  document.getElementById('drawer-tower')?.addEventListener('change', async (e) => {
+    const sel = e.target.closest('select[data-matrix-agent]');
+    if (!sel) return;
+    try {
+      await api('/api/agents/grant', 'POST', { agentId: sel.dataset.matrixAgent, accountId: sel.dataset.matrixAcct, permission: sel.value });
+      showToast('权限矩阵已更新');
+    } catch (err) { showToast(err.message, true); }
+  });
+  document.querySelector('button[data-open-drawer="drawer-tower"]')?.addEventListener('click', () => void loadTowerData());
 
   applyTheme(theme);
   applyLanguage(lang);
   loadAllWarehouse();
+  loadTowerData();
   connectSse();
   requestAnimationFrame(syncSegmentedThumbs);
   setTimeout(() => { syncSegmentedThumbs(); drawSwitchboardCables(); }, 180);
-  setInterval(() => { loadAllWarehouse(); }, 25000);
+  setInterval(() => { loadAllWarehouse(); loadTowerData(); }, 25000);
 })();
 </script>
 </body>

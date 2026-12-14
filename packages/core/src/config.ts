@@ -4,6 +4,7 @@ import YAML from 'yaml';
 import type { KurokoPaths } from './paths.js';
 
 export type BrowserMode = 'parked' | 'headless';
+export type BrowserEnginePreference = 'auto' | 'chromium' | 'lightpanda';
 export type PermissionMode = 'standard' | 'yolo';
 export type VaultProviderType =
   | 'os-keychain'
@@ -18,6 +19,10 @@ export interface KurokoPermissionsConfig {
   yolo_bypass_policy: boolean;
   /** Global Kill-Switch: when true, all agent-facing browser/API/account operations are paused immediately. */
   agent_paused?: boolean;
+  /** When true, require a valid KUROKO_AGENT_TOKEN even if zero agents are registered. */
+  require_agent_token?: boolean;
+  /** Default timeout for synchronous approval queue waits (e.g. "120s"). */
+  approval_timeout?: string;
 }
 
 export interface KurokoVaultConfig {
@@ -70,9 +75,14 @@ export interface KurokoConfig {
   permissions: KurokoPermissionsConfig;
   browser: {
     mode: BrowserMode;
+    engine?: BrowserEnginePreference;
     executable: string;
+    lightpanda_executable?: string;
     default_profile: string;
     mute_audio: boolean;
+    ai_lite_mode?: boolean;
+    stealth?: boolean;
+    session_ttl?: string;
     idle_sleep_after: string;
     auto_focus_on_blocker: boolean;
     auto_hide_after_human: boolean;
@@ -95,12 +105,19 @@ export const DEFAULT_CONFIG: KurokoConfig = {
     mode: 'standard',
     yolo_bypass_policy: true,
     agent_paused: false,
+    require_agent_token: false,
+    approval_timeout: '120s',
   },
   browser: {
     mode: 'parked',
+    engine: 'auto',
     executable: 'auto',
+    lightpanda_executable: 'auto',
     default_profile: 'sandbox',
     mute_audio: true,
+    ai_lite_mode: true,
+    stealth: true,
+    session_ttl: '30m',
     idle_sleep_after: '15m',
     auto_focus_on_blocker: false,
     auto_hide_after_human: true,

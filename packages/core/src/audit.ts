@@ -7,7 +7,9 @@ export interface AuditEntry {
   ts: string;
   action: string;
   risk: 'local' | 'read' | 'write' | 'exec';
-  status: 'ok' | 'blocked' | 'human_required' | 'oauth_consent' | 'error';
+  status: 'ok' | 'blocked' | 'human_required' | 'oauth_consent' | 'pending_approval' | 'error';
+  agentId?: string;
+  sessionId?: string;
   cwd?: string;
   profile?: string;
   url?: string;

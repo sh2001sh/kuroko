@@ -4,6 +4,7 @@ import http from 'node:http';
 import {
   ACCOUNT_PRESETS,
   AccountManager,
+  AgentManager,
   AuditLogger,
   ContextManager,
   EphemeralAllowStore,
@@ -15,6 +16,7 @@ import {
   saveConfig,
   savePolicy,
   type AccountPermissionLevel,
+  type AgentAccountPermission,
   type AuditEntry,
   type KurokoConfig,
   type KurokoPaths,
@@ -31,6 +33,7 @@ import {
   unlockPolicy,
   type VaultProvider,
 } from '@kuroko/vault';
+import type { ApprovalQueue } from './approval-queue.js';
 import { detectBrowserExecutable } from './browser-launcher.js';
 import type { BrowserManager } from './browser-manager.js';
 import {
@@ -155,6 +158,7 @@ export class DashboardUiServer {
   private ttlTimer: NodeJS.Timeout | null = null;
   private sseClients = new Set<http.ServerResponse>();
   private unsubAudit: (() => void) | null = null;
+  private unsubApprovals: (() => void) | null = null;
   private sseHeartbeatTimer: NodeJS.Timeout | null = null;
   private filePollTimer: NodeJS.Timeout | null = null;
   private lastAuditFileBytes = 0;
@@ -166,6 +170,8 @@ export class DashboardUiServer {
       audit: AuditLogger;
       contexts: ContextManager;
       accounts: AccountManager;
+      agents: AgentManager;
+      approvals: ApprovalQueue;
       vault: VaultProvider;
       connectors: ConnectorRegistry;
       browsers: BrowserManager;
@@ -217,7 +223,7 @@ export class DashboardUiServer {
       }
     }
 
-    // Real-time in-process audit push for SSE
+    // Real-time in-process audit & approval queue push for SSE
     this.unsubAudit = this.options.audit.subscribe((entry) => {
       if (fs.existsSync(this.options.paths.auditFile)) {
         try {
@@ -227,6 +233,9 @@ export class DashboardUiServer {
         }
       }
       this.broadcastSse('audit', entry);
+    });
+    this.unsubApprovals = this.options.approvals.subscribe((kind, approval) => {
+      this.broadcastSse('approval', { kind, approval });
     });
 
     // Also detect external CLI appends (e.g. `kuroko run` / `kuroko vault set`) every 1.5s
@@ -388,6 +397,11 @@ export class DashboardUiServer {
 
       const allAccounts = accounts.list();
       const activeAccounts = allAccounts.filter((a) => a.permission !== 'paused').length;
+      const approvalSnapshot = this.options.approvals.list(false);
+      const activeLeases = browsers.listLeases();
+      const allAgents = this.options.agents.listPublic();
+      const distillDrafts = browsers.getDistillStore().listDrafts();
+      const engines = browsers.detectEngines();
       this.sendJson(res, 200, {
         ok: true,
         daemon: this.options.getDaemonInfo(),
@@ -397,11 +411,15 @@ export class DashboardUiServer {
         policyLock,
         ephemeralAllows: this.options.allowStore?.list() ?? [],
         runningBrowsers: browsers.getRunningProfiles(),
+        engines,
+        activeLeases,
+        pendingApprovals: approvalSnapshot.pending,
         health: {
           nodeVersion: process.version,
           browser: detectedBrowser
             ? { ok: true, detail: `${detectedBrowser.name} [${detectedBrowser.source}]` }
             : { ok: false, detail: 'No Chromium browser found' },
+          lightpanda: { ok: engines.lightpanda.available, detail: engines.lightpanda.detail },
           vault: vaultHealth,
           hostBridge: hostChrome
             ? { ok: true, detail: `${hostChrome.browser} (${hostChrome.displayName})` }
@@ -417,6 +435,10 @@ export class DashboardUiServer {
         counts: {
           accounts: allAccounts.length,
           activeAccounts,
+          agents: allAgents.length,
+          activeLeases: activeLeases.length,
+          pendingApprovals: approvalSnapshot.pending.length,
+          distillDrafts: distillDrafts.length,
           vaultSecrets: vaultItems.length,
           mountedContexts: effectiveCtx.mounted.length,
           connectors: connectors.catalog().length,
@@ -1225,6 +1247,255 @@ export class DashboardUiServer {
       return;
     }
 
+    // --- v1.0.0 AI Control Tower APIs (Approvals, Agents, Leases, Distill Review) ---
+    if (method === 'GET' && pathname === '/api/approvals') {
+      const includeHistory = parsed.searchParams.get('all') !== '0';
+      const snap = this.options.approvals.list(includeHistory);
+      this.sendJson(res, 200, { ok: true, ...snap });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/approvals/approve') {
+      const body = await readJsonBody<{ id?: string }>(req);
+      if (!body.id) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing approval id' });
+        return;
+      }
+      const approval = this.options.approvals.approve(body.id, 'human-ui');
+      audit.log({
+        action: 'ui.approvalApprove',
+        risk: 'local',
+        status: 'ok',
+        agentId: approval.agentId,
+        sessionId: approval.sessionId,
+        target: approval.id,
+        detail: approval.summary,
+      });
+      this.sendJson(res, 200, { ok: true, approval });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/approvals/deny') {
+      const body = await readJsonBody<{ id?: string; reason?: string }>(req);
+      if (!body.id) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing approval id' });
+        return;
+      }
+      const approval = this.options.approvals.deny(body.id, body.reason || 'Denied in kuroko ui', 'human-ui');
+      audit.log({
+        action: 'ui.approvalDeny',
+        risk: 'local',
+        status: 'ok',
+        agentId: approval.agentId,
+        sessionId: approval.sessionId,
+        target: approval.id,
+        detail: approval.reason,
+      });
+      this.sendJson(res, 200, { ok: true, approval });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/agents') {
+      this.sendJson(res, 200, {
+        ok: true,
+        agents: this.options.agents.listPublic(),
+        accounts: accounts.list().map((a) => ({ id: a.id, label: a.label, domain: a.domain, permission: a.permission })),
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/agents/create') {
+      const body = await readJsonBody<{
+        id?: string;
+        label?: string;
+        defaultPermission?: AgentAccountPermission;
+        notes?: string;
+      }>(req);
+      if (!body.id) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing agent id' });
+        return;
+      }
+      const created = this.options.agents.create({
+        id: body.id,
+        label: body.label,
+        defaultPermission: body.defaultPermission,
+        notes: body.notes,
+      });
+      audit.log({
+        action: 'ui.agentCreate',
+        risk: 'local',
+        status: 'ok',
+        target: created.record.id,
+        detail: `defaultPerm=${created.record.defaultPermission}`,
+      });
+      this.sendJson(res, 200, { ok: true, ...created });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/agents/rotate') {
+      const body = await readJsonBody<{ id?: string }>(req);
+      if (!body.id) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing agent id' });
+        return;
+      }
+      const rotated = this.options.agents.rotateToken(body.id);
+      audit.log({ action: 'ui.agentRotate', risk: 'local', status: 'ok', target: rotated.record.id });
+      this.sendJson(res, 200, { ok: true, ...rotated });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/agents/pause') {
+      const body = await readJsonBody<{ id?: string; paused?: boolean }>(req);
+      if (!body.id || typeof body.paused !== 'boolean') {
+        this.sendJson(res, 400, { ok: false, error: 'Missing agent id or paused flag' });
+        return;
+      }
+      const agent = this.options.agents.setPaused(body.id, body.paused);
+      const revokedLeases = body.paused ? await browsers.revokeAgentLeases(agent.id) : 0;
+      audit.log({
+        action: body.paused ? 'ui.agentPause' : 'ui.agentResume',
+        risk: 'local',
+        status: 'ok',
+        target: agent.id,
+        detail: body.paused ? `revokedLeases=${revokedLeases}` : undefined,
+      });
+      this.sendJson(res, 200, { ok: true, agent, revokedLeases });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/agents/grant') {
+      const body = await readJsonBody<{
+        agentId?: string;
+        accountId?: string;
+        permission?: AgentAccountPermission | 'default' | null;
+      }>(req);
+      if (!body.agentId || !body.accountId) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing agentId or accountId' });
+        return;
+      }
+      const perm = body.permission === 'default' || body.permission === null ? null : body.permission;
+      const agent = this.options.agents.setAccountPermission(body.agentId, body.accountId, perm ?? null);
+      audit.log({
+        action: 'ui.agentGrant',
+        risk: 'local',
+        status: 'ok',
+        target: `${agent.id}:${body.accountId}`,
+        detail: `perm=${perm ?? 'default'}`,
+      });
+      this.sendJson(res, 200, { ok: true, agent });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/agents/delete') {
+      const body = await readJsonBody<{ id?: string }>(req);
+      if (!body.id) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing agent id' });
+        return;
+      }
+      const revokedLeases = await browsers.revokeAgentLeases(body.id);
+      const out = this.options.agents.revoke(body.id);
+      audit.log({
+        action: 'ui.agentRevoke',
+        risk: 'local',
+        status: 'ok',
+        target: out.id,
+        detail: `revokedLeases=${revokedLeases}`,
+      });
+      this.sendJson(res, 200, { ok: true, ...out, revokedLeases });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/sessions') {
+      this.sendJson(res, 200, {
+        ok: true,
+        leases: browsers.listLeases(),
+        runningBrowsers: browsers.getRunningProfiles(),
+      });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/sessions/watch') {
+      const body = await readJsonBody<{ leaseId?: string; ttl?: string }>(req);
+      if (!body.leaseId) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing leaseId' });
+        return;
+      }
+      const ttlMs = body.ttl ? parseDurationMs(body.ttl) : undefined;
+      const info = await browsers.startWatchOnLease(body.leaseId, 'human-ui', ttlMs, undefined, true);
+      audit.log({ action: 'ui.sessionWatch', risk: 'local', status: 'ok', sessionId: body.leaseId });
+      this.sendJson(res, 200, { ok: true, watch: info });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/sessions/close') {
+      const body = await readJsonBody<{ leaseId?: string }>(req);
+      if (!body.leaseId) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing leaseId' });
+        return;
+      }
+      const closed = await browsers.closeLease(body.leaseId, 'human-ui', true);
+      audit.log({ action: 'ui.sessionClose', risk: 'local', status: 'ok', sessionId: body.leaseId });
+      this.sendJson(res, 200, { ok: true, closed });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/distill') {
+      const store = browsers.getDistillStore();
+      this.sendJson(res, 200, {
+        ok: true,
+        drafts: store.listDrafts(),
+        macros: store.listMacros(),
+      });
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/distill/read') {
+      const name = parsed.searchParams.get('name') ?? '';
+      const data = browsers.getDistillStore().readDraft(name);
+      this.sendJson(res, 200, { ok: true, ...data });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/distill/approve') {
+      const body = await readJsonBody<{ name?: string; content?: string }>(req);
+      if (!body.name) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing draft name' });
+        return;
+      }
+      const saved = browsers.getDistillStore().approveApiDraft(body.name, connectors, body.content);
+      audit.log({
+        action: 'ui.distillApprove',
+        risk: 'local',
+        status: 'ok',
+        target: saved.connectorName,
+        detail: `filename=${saved.filename}`,
+      });
+      this.sendJson(res, 200, { ok: true, ...saved });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/distill/discard') {
+      const body = await readJsonBody<{ name?: string }>(req);
+      if (!body.name) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing draft name' });
+        return;
+      }
+      const deleted = browsers.getDistillStore().discardDraft(body.name);
+      this.sendJson(res, 200, { ok: true, deleted });
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/api/distill/delete-macro') {
+      const body = await readJsonBody<{ name?: string }>(req);
+      if (!body.name) {
+        this.sendJson(res, 400, { ok: false, error: 'Missing macro name' });
+        return;
+      }
+      const deleted = browsers.getDistillStore().deleteMacro(body.name);
+      this.sendJson(res, 200, { ok: true, deleted });
+      return;
+    }
+
     if (method === 'POST' && pathname === '/api/shutdown') {
       this.sendJson(res, 200, { ok: true });
       setTimeout(() => {
@@ -1242,6 +1513,10 @@ export class DashboardUiServer {
     if (this.unsubAudit) {
       this.unsubAudit();
       this.unsubAudit = null;
+    }
+    if (this.unsubApprovals) {
+      this.unsubApprovals();
+      this.unsubApprovals = null;
     }
     if (this.sseHeartbeatTimer) {
       clearInterval(this.sseHeartbeatTimer);

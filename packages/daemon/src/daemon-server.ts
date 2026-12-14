@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import {
   AccountManager,
+  AgentManager,
   AuditLogger,
   ContextManager,
   encodeNdjson,
@@ -11,15 +12,20 @@ import {
   loadConfig,
   loadPolicy,
   parseDurationMs,
+  resolveEffectiveAccountPermission,
   saveConfig,
   wrapUntrustedContent,
   type AccountPermissionLevel,
+  type AccountRecord,
+  type AgentAccountPermission,
+  type BrowserEnginePreference,
   type IpcRequest,
   type IpcResponse,
   type KurokoConfig,
   type KurokoPaths,
   type KurokoPolicy,
   type PermissionMode,
+  type ResolvedCallerIdentity,
 } from '@kuroko/core';
 import { ConnectorRegistry, resolveActivationLinkInternal } from '@kuroko/connectors';
 import {
@@ -39,9 +45,18 @@ import {
   verifyControlToken,
   type VaultProvider,
 } from '@kuroko/vault';
+import { ApprovalQueue } from './approval-queue.js';
 import { BrowserManager, PolicyBlockedError } from './browser-manager.js';
 import { readBundledNativePluginYaml } from './bundled-catalog.js';
 import { buildCapabilitiesSnapshot, enrichAccount } from './capabilities.js';
+import { instantiateMacroSteps } from './distiller.js';
+import {
+  planContainsWriteStep,
+  summarizeExecPlanForApproval,
+  validateExecPlan,
+  type ExecPlanStep,
+  type PlanReturnMode,
+} from './plan-types.js';
 import { DashboardUiServer } from './ui-server.js';
 
 export class KurokoDaemonServer {
@@ -51,6 +66,8 @@ export class KurokoDaemonServer {
   private readonly audit: AuditLogger;
   private readonly contexts: ContextManager;
   private readonly accounts: AccountManager;
+  private readonly agents: AgentManager;
+  private readonly approvals: ApprovalQueue;
   private readonly vault: VaultProvider;
   private readonly connectors: ConnectorRegistry;
   private readonly allowStore: EphemeralAllowStore;
@@ -68,6 +85,8 @@ export class KurokoDaemonServer {
     this.audit = new AuditLogger(paths);
     this.contexts = new ContextManager(paths);
     this.accounts = new AccountManager(paths);
+    this.agents = new AgentManager(paths);
+    this.approvals = new ApprovalQueue();
     this.vault = vaultOverride ?? createVaultProvider(paths, this.config);
     this.connectors = new ConnectorRegistry(paths);
     this.allowStore = new EphemeralAllowStore();
@@ -98,7 +117,19 @@ export class KurokoDaemonServer {
       method === 'ctx.mount' ||
       method === 'ui.start' ||
       method === 'ui.stop' ||
-      method === 'daemon.stop'
+      method === 'daemon.stop' ||
+      method === 'agent.create' ||
+      method === 'agent.rotateToken' ||
+      method === 'agent.revoke' ||
+      method === 'agent.pause' ||
+      method === 'agent.resume' ||
+      method === 'agent.grant' ||
+      method === 'agent.setDefaultPermission' ||
+      method === 'approval.approve' ||
+      method === 'approval.deny' ||
+      method === 'distill.approveDraft' ||
+      method === 'distill.discardDraft' ||
+      method === 'distill.deleteMacro'
     );
   }
 
@@ -169,6 +200,7 @@ export class KurokoDaemonServer {
 
   async stop(): Promise<void> {
     if (this.ttlTimer) clearInterval(this.ttlTimer);
+    this.approvals.clearAll();
     if (this.uiServer) {
       await this.uiServer.stop().catch(() => {});
       this.uiServer = null;
@@ -242,17 +274,155 @@ export class KurokoDaemonServer {
     };
   }
 
+  private async enforceAccountAccess(options: {
+    id: string;
+    caller: ResolvedCallerIdentity;
+    account: AccountRecord | null;
+    isWrite: boolean;
+    action: string;
+    target: string;
+    summary: string;
+    preview?: string;
+    sessionId?: string;
+    cwd?: string;
+    profile?: string;
+    noWait?: boolean;
+    approvalTimeoutMs?: number;
+  }): Promise<IpcResponse | null> {
+    const { id, caller, account, isWrite, action, target, summary, preview, sessionId, cwd, profile } = options;
+    if (!account) return null;
+
+    const effPerm = resolveEffectiveAccountPermission({
+      globalPaused: Boolean(this.config.permissions.agent_paused),
+      caller,
+      account,
+    });
+
+    if (effPerm === 'paused') {
+      const detail = caller.isAnonymous
+        ? `Anonymous caller denied access to registered account "${account.id}". Set KUROKO_AGENT_TOKEN.`
+        : `Effective permission=paused (agent=${caller.agentId}, account=${account.id})`;
+      this.audit.log({
+        action,
+        risk: isWrite ? 'write' : 'read',
+        status: 'blocked',
+        agentId: caller.agentId,
+        sessionId,
+        cwd,
+        profile,
+        target: account.id,
+        detail,
+      });
+      return {
+        id,
+        ok: false,
+        status: caller.isAnonymous ? 'AGENT_AUTH_REQUIRED' : 'BLOCKED_BY_POLICY',
+        error: caller.isAnonymous
+          ? `Registered agents exist: accessing account "${account.id}" requires a valid KUROKO_AGENT_TOKEN.`
+          : `Access denied for agent "${caller.agentId}" on account "${account.label}" (${account.id}): effective permission is "paused".`,
+      };
+    }
+
+    if (isWrite && effPerm === 'read-only') {
+      this.audit.log({
+        action,
+        risk: 'write',
+        status: 'blocked',
+        agentId: caller.agentId,
+        sessionId,
+        cwd,
+        profile,
+        target: account.id,
+        detail: `Effective permission=read-only (agent=${caller.agentId}, account=${account.id})`,
+      });
+      return {
+        id,
+        ok: false,
+        status: 'BLOCKED_BY_POLICY',
+        error: `Agent "${caller.agentId}" has read-only permission on account "${account.label}" (${account.id}). Write action "${action}" blocked.`,
+      };
+    }
+
+    if (isWrite && effPerm === 'require-approval') {
+      const timeoutMs =
+        options.approvalTimeoutMs ?? parseDurationMs(this.config.permissions.approval_timeout || '120s');
+      const approvalReq = this.approvals.create({
+        agentId: caller.agentId,
+        accountId: account.id,
+        sessionId,
+        action,
+        target,
+        summary,
+        preview,
+        timeoutMs,
+      });
+      this.audit.log({
+        action,
+        risk: 'write',
+        status: 'pending_approval',
+        agentId: caller.agentId,
+        sessionId,
+        cwd,
+        profile,
+        target: account.id,
+        detail: `approvalId=${approvalReq.id} summary=${summary.slice(0, 120)}`,
+      });
+
+      if (options.noWait) {
+        return {
+          id,
+          ok: false,
+          status: 'PENDING_APPROVAL',
+          data: { approval: approvalReq },
+          error: `Action requires human approval (${approvalReq.id}). Approve via "kuroko approve ${approvalReq.id}" or kuroko ui.`,
+        };
+      }
+
+      const decision = await this.approvals.waitForDecision(approvalReq.id);
+      if (decision.status !== 'approved') {
+        this.audit.log({
+          action,
+          risk: 'write',
+          status: 'blocked',
+          agentId: caller.agentId,
+          sessionId,
+          cwd,
+          profile,
+          target: account.id,
+          detail: `approval=${decision.status} id=${decision.id} reason=${decision.reason ?? ''}`,
+        });
+        return {
+          id,
+          ok: false,
+          status: 'BLOCKED_BY_POLICY',
+          data: { approval: decision },
+          error: `Approval ${decision.id} ${decision.status}${decision.reason ? `: ${decision.reason}` : ''}`,
+        };
+      }
+    }
+
+    return null;
+  }
+
   private async dispatch(req: IpcRequest): Promise<IpcResponse> {
     const { id, method, params = {} } = req;
     const { profile, cwd, untrustedProjectWarning } = this.resolveProfile(params);
+    const isAdminAuthenticated = verifyControlToken(this.controlToken, req.adminToken);
+
+    // Resolve caller agent identity from KUROKO_AGENT_TOKEN (unforgeable SHA-256 hash match)
+    const caller = this.agents.resolveCallerIdentity(
+      req.agentToken,
+      Boolean(this.config.permissions.require_agent_token),
+    );
 
     // Control-Plane vs Data-Plane separation: reject unauthenticated IPC calls for human-only mutations
     if (this.requiresControlPlaneAuth(method, params)) {
-      if (!verifyControlToken(this.controlToken, req.adminToken)) {
+      if (!isAdminAuthenticated) {
         this.audit.log({
           action: method,
           risk: 'write',
           status: 'blocked',
+          agentId: caller.agentId,
           cwd,
           profile,
           detail: `ADMIN_AUTH_REQUIRED (control-plane IPC rejected; tokenSource=${this.controlTokenSource})`,
@@ -267,6 +437,24 @@ export class KurokoDaemonServer {
       }
     }
 
+    // Reject explicitly supplied invalid/revoked KUROKO_AGENT_TOKEN on non-admin requests
+    if (caller.authError && !isAdminAuthenticated) {
+      this.audit.log({
+        action: method,
+        risk: 'read',
+        status: 'blocked',
+        agentId: 'anonymous',
+        cwd,
+        detail: caller.authError,
+      });
+      return {
+        id,
+        ok: false,
+        status: 'AGENT_AUTH_REQUIRED',
+        error: caller.authError,
+      };
+    }
+
     // Enforce OS Keychain / HMAC policy lock integrity before executing agent-facing operations
     const bypassIntegrityCheck =
       method.startsWith('daemon.') ||
@@ -274,20 +462,26 @@ export class KurokoDaemonServer {
       method.startsWith('ui.') ||
       method.startsWith('mode.') ||
       method.startsWith('allow.') ||
+      method.startsWith('agent.') ||
+      method.startsWith('approval.') ||
       method === 'capabilities.get' ||
       method === 'account.list' ||
       method === 'account.save' ||
       method === 'account.setPermission' ||
       method === 'account.remove' ||
       method === 'account.login' ||
-      method === 'account.markLoggedIn';
+      method === 'account.markLoggedIn' ||
+      method === 'distill.approveDraft' ||
+      method === 'distill.discardDraft' ||
+      method === 'distill.deleteMacro';
     if (!bypassIntegrityCheck) {
       // Global Kill-Switch check
       if (this.config.permissions.agent_paused) {
         this.audit.log({
           action: method,
-          risk: method.startsWith('act.') ? 'write' : 'read',
+          risk: method.startsWith('act.') || method === 'exec.plan' ? 'write' : 'read',
           status: 'blocked',
+          agentId: caller.agentId,
           cwd,
           profile,
           detail: 'AGENT_PAUSED (Global Kill-Switch active)',
@@ -301,12 +495,32 @@ export class KurokoDaemonServer {
         };
       }
 
+      // Per-Agent Kill-Switch check
+      if (caller.agent?.paused) {
+        this.audit.log({
+          action: method,
+          risk: method.startsWith('act.') || method === 'exec.plan' ? 'write' : 'read',
+          status: 'blocked',
+          agentId: caller.agentId,
+          cwd,
+          profile,
+          detail: `AGENT_INDIVIDUALLY_PAUSED (agent=${caller.agentId})`,
+        });
+        return {
+          id,
+          ok: false,
+          status: 'BLOCKED_BY_POLICY',
+          error: `Agent "${caller.agentId}" is individually paused by the user. Resume via "kuroko agent resume ${caller.agentId}" or kuroko ui.`,
+        };
+      }
+
       const lockStatus = await getPolicyLockStatus(this.paths, this.config);
       if (lockStatus.locked && !lockStatus.valid) {
         this.audit.log({
           action: method,
           risk: method.startsWith('act.') ? 'write' : 'read',
           status: 'blocked',
+          agentId: caller.agentId,
           cwd,
           profile,
           detail: `POLICY_TAMPERED: ${lockStatus.reason ?? 'policy.yaml hash mismatch'}`,
@@ -321,7 +535,7 @@ export class KurokoDaemonServer {
         };
       }
 
-      // Per-account permission guard for browser profile reads (paused blocks all reads) & mutations
+      // Per-account permission guard for legacy browser profile reads & mutations
       const isBrowserRead =
         method === 'browser.open' ||
         method === 'browser.snapshot' ||
@@ -340,40 +554,19 @@ export class KurokoDaemonServer {
       if (isBrowserRead || isBrowserMutation) {
         const linkedAcct = this.accounts.findByProfile(profile);
         if (linkedAcct) {
-          if (linkedAcct.permission === 'paused') {
-            this.audit.log({
-              action: method,
-              risk: isBrowserMutation ? 'write' : 'read',
-              status: 'blocked',
-              cwd,
-              profile,
-              target: linkedAcct.id,
-              detail: `Account "${linkedAcct.id}" permission=paused`,
-            });
-            return {
-              id,
-              ok: false,
-              status: 'BLOCKED_BY_POLICY',
-              error: `Account "${linkedAcct.label}" (${linkedAcct.id}) is paused by the user. Browser operations on profile "${profile}" are blocked.`,
-            };
-          }
-          if (isBrowserMutation && linkedAcct.permission !== 'autonomous') {
-            this.audit.log({
-              action: method,
-              risk: 'write',
-              status: 'blocked',
-              cwd,
-              profile,
-              target: linkedAcct.id,
-              detail: `Account "${linkedAcct.id}" permission=${linkedAcct.permission}`,
-            });
-            return {
-              id,
-              ok: false,
-              status: 'BLOCKED_BY_POLICY',
-              error: `Account "${linkedAcct.label}" (${linkedAcct.id}) is currently set to "${linkedAcct.permission}". Mutating browser actions require "autonomous" permission.`,
-            };
-          }
+          const denied = await this.enforceAccountAccess({
+            id,
+            caller,
+            account: linkedAcct,
+            isWrite: isBrowserMutation,
+            action: method,
+            target: linkedAcct.id,
+            summary: `${method} on profile ${profile}`,
+            cwd,
+            profile,
+            noWait: Boolean(params.noWait),
+          });
+          if (denied) return denied;
         }
       }
     }
@@ -455,6 +648,7 @@ export class KurokoDaemonServer {
       }
 
       case 'capabilities.get': {
+        const engineStatus = this.browsers.getEngineAvailability();
         const snap = await buildCapabilitiesSnapshot({
           paths: this.paths,
           config: this.config,
@@ -462,6 +656,9 @@ export class KurokoDaemonServer {
           contexts: this.contexts,
           vault: this.vault,
           connectors: this.connectors,
+          caller,
+          lightpandaAvailable: engineStatus.lightpandaAvailable,
+          activeLeases: this.browsers.listLeases(caller.agentId).length,
           cwd,
           includePaused: Boolean(params.includePaused),
         });
@@ -469,6 +666,7 @@ export class KurokoDaemonServer {
           action: 'capabilities.get',
           risk: 'read',
           status: 'ok',
+          agentId: caller.agentId,
           cwd,
           detail: `accounts=${snap.accounts.length} paused=${snap.agentPaused}`,
         });
@@ -641,22 +839,18 @@ export class KurokoDaemonServer {
         const acctId = String(params.id ?? '');
         const acct = this.accounts.get(acctId);
         if (!acct) throw new Error(`Account "${acctId}" not found. Run "kuroko capabilities" to see authorized accounts.`);
-        if (acct.permission === 'paused') {
-          this.audit.log({
-            action: 'account.open',
-            risk: 'read',
-            status: 'blocked',
-            cwd,
-            target: acct.id,
-            detail: 'Account is paused',
-          });
-          return {
-            id,
-            ok: false,
-            status: 'BLOCKED_BY_POLICY',
-            error: `Account "${acct.label}" (${acct.id}) is paused by the user.`,
-          };
-        }
+        const denied = await this.enforceAccountAccess({
+          id,
+          caller,
+          account: acct,
+          isWrite: false,
+          action: 'account.open',
+          target: acct.id,
+          summary: `Open account ${acct.id}`,
+          cwd,
+          profile: acct.profile,
+        });
+        if (denied) return denied;
         const targetUrl =
           typeof params.url === 'string' && params.url.trim() ? params.url.trim() : acct.consoleUrl;
         const openRes = await this.browsers.open(acct.profile, targetUrl);
@@ -715,14 +909,19 @@ export class KurokoDaemonServer {
         const acctId = String(params.id ?? '');
         const acct = this.accounts.get(acctId);
         if (!acct) throw new Error(`Account "${acctId}" not found.`);
-        if (acct.permission !== 'autonomous') {
-          return {
-            id,
-            ok: false,
-            status: 'BLOCKED_BY_POLICY',
-            error: `Account "${acct.label}" has permission="${acct.permission}". Auto-login requires "autonomous" permission.`,
-          };
-        }
+        const denied = await this.enforceAccountAccess({
+          id,
+          caller,
+          account: acct,
+          isWrite: true,
+          action: 'account.autoLogin',
+          target: acct.id,
+          summary: `Auto-login on account ${acct.label} (${acct.id})`,
+          cwd,
+          profile: acct.profile,
+          noWait: Boolean(params.noWait),
+        });
+        if (denied) return denied;
         const snap = await this.browsers.snapshot(acct.profile);
         if (snap.status === 'HUMAN_ACTION_REQUIRED') {
           return {
@@ -853,6 +1052,8 @@ export class KurokoDaemonServer {
           audit: this.audit,
           contexts: this.contexts,
           accounts: this.accounts,
+          agents: this.agents,
+          approvals: this.approvals,
           vault: this.vault,
           connectors: this.connectors,
           browsers: this.browsers,
@@ -1055,21 +1256,18 @@ export class KurokoDaemonServer {
         const name = String(params.connector ?? '');
         const action = String(params.action ?? '');
         const linkedAcct = this.accounts.findByPlugin(name);
-        if (linkedAcct && linkedAcct.permission === 'paused') {
-          this.audit.log({
-            action: `connector.${name}.${action}`,
-            risk: 'read',
-            status: 'blocked',
-            cwd,
-            target: linkedAcct.id,
-            detail: 'Linked account is paused',
-          });
-          return {
+        if (linkedAcct) {
+          const denied = await this.enforceAccountAccess({
             id,
-            ok: false,
-            status: 'BLOCKED_BY_POLICY',
-            error: `Account "${linkedAcct.label}" (${linkedAcct.id}) is paused by the user.`,
-          };
+            caller,
+            account: linkedAcct,
+            isWrite: false,
+            action: `connector.${name}.${action}`,
+            target: linkedAcct.id,
+            summary: `API read ${name}.${action}`,
+            cwd,
+          });
+          if (denied) return denied;
         }
         const risk = this.connectors.getActionRisk(name, action);
         if (!risk) throw new Error(`Unknown connector or action: "${name}.${action}"`);
@@ -1124,21 +1322,24 @@ export class KurokoDaemonServer {
         const name = String(params.connector ?? '');
         const action = String(params.action ?? '');
         const linkedAcct = this.accounts.findByPlugin(name);
-        if (linkedAcct && linkedAcct.permission !== 'autonomous') {
-          this.audit.log({
-            action: `connector.${name}.${action}`,
-            risk: 'write',
-            status: 'blocked',
-            cwd,
-            target: linkedAcct.id,
-            detail: `Account permission=${linkedAcct.permission}`,
-          });
-          return {
+        if (linkedAcct) {
+          const denied = await this.enforceAccountAccess({
             id,
-            ok: false,
-            status: 'BLOCKED_BY_POLICY',
-            error: `Account "${linkedAcct.label}" (${linkedAcct.id}) is set to "${linkedAcct.permission}". Write API actions require "autonomous" permission.`,
-          };
+            caller,
+            account: linkedAcct,
+            isWrite: true,
+            action: `connector.${name}.${action}`,
+            target: linkedAcct.id,
+            summary: `API write ${name}.${action}`,
+            preview: JSON.stringify(params.args ?? {}),
+            cwd,
+            noWait: Boolean(params.noWait),
+            approvalTimeoutMs:
+              typeof params.approvalTimeout === 'string'
+                ? parseDurationMs(params.approvalTimeout)
+                : undefined,
+          });
+          if (denied) return denied;
         }
         const connector = this.connectors.getConnector(name);
         if (!connector) throw new Error(`Connector not found or not executable: "${name}"`);
@@ -1632,6 +1833,784 @@ export class KurokoDaemonServer {
           detail: `bytes=${res.bytes} shredded=${res.shredded}`,
         });
         return { id, ok: true, status: 'READY', meta: { profile }, data: res };
+      }
+
+      // =====================================================================
+      // v1.0.0 Multi-Agent Governance, Approvals, Tab Leases, Plan Exec,
+      // Fast Markdown Reader, WebMCP Bridge & Web-to-API/Macro Distiller
+      // =====================================================================
+
+      case 'agent.list': {
+        return {
+          id,
+          ok: true,
+          status: 'READY',
+          data: {
+            agents: this.agents.listPublic(),
+            caller: {
+              agentId: caller.agentId,
+              isRegistered: caller.isRegistered,
+              isAnonymous: caller.isAnonymous,
+              isDefaultLocal: caller.isDefaultLocal,
+            },
+          },
+        };
+      }
+
+      case 'agent.create': {
+        const created = this.agents.create({
+          id: String(params.id ?? ''),
+          label: typeof params.label === 'string' ? params.label : undefined,
+          defaultPermission:
+            typeof params.defaultPermission === 'string'
+              ? (params.defaultPermission as AgentAccountPermission)
+              : undefined,
+          accountPermissions:
+            params.accountPermissions && typeof params.accountPermissions === 'object'
+              ? (params.accountPermissions as Record<string, AgentAccountPermission>)
+              : undefined,
+          maxConcurrentSessions:
+            typeof params.maxConcurrentSessions === 'number'
+              ? params.maxConcurrentSessions
+              : undefined,
+          notes: typeof params.notes === 'string' ? params.notes : undefined,
+        });
+        this.audit.log({
+          action: 'agent.create',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          target: created.record.id,
+          detail: `defaultPerm=${created.record.defaultPermission}`,
+        });
+        return { id, ok: true, status: 'READY', data: created };
+      }
+
+      case 'agent.rotateToken': {
+        const targetId = String(params.id ?? '');
+        const rotated = this.agents.rotateToken(targetId);
+        this.audit.log({
+          action: 'agent.rotateToken',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          target: rotated.record.id,
+        });
+        return { id, ok: true, status: 'READY', data: rotated };
+      }
+
+      case 'agent.revoke': {
+        const targetId = String(params.id ?? '');
+        const closedLeases = await this.browsers.revokeAgentLeases(targetId);
+        const res = this.agents.revoke(targetId);
+        this.audit.log({
+          action: 'agent.revoke',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          target: res.id,
+          detail: `deleted=${res.deleted} revokedLeases=${closedLeases}`,
+        });
+        return { id, ok: true, status: 'READY', data: { ...res, revokedLeases: closedLeases } };
+      }
+
+      case 'agent.pause': {
+        const targetId = String(params.id ?? '');
+        const rec = this.agents.setPaused(targetId, true);
+        const closedLeases = await this.browsers.revokeAgentLeases(rec.id);
+        this.audit.log({
+          action: 'agent.pause',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          target: rec.id,
+          detail: `revokedLeases=${closedLeases}`,
+        });
+        return { id, ok: true, status: 'READY', data: { agent: rec, revokedLeases: closedLeases } };
+      }
+
+      case 'agent.resume': {
+        const targetId = String(params.id ?? '');
+        const rec = this.agents.setPaused(targetId, false);
+        this.audit.log({
+          action: 'agent.resume',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          target: rec.id,
+        });
+        return { id, ok: true, status: 'READY', data: { agent: rec } };
+      }
+
+      case 'agent.grant': {
+        const agentId = String(params.agentId ?? '');
+        const accountId = String(params.accountId ?? '');
+        const rawPerm = params.permission;
+        const perm =
+          rawPerm === null || rawPerm === 'default' || rawPerm === 'clear'
+            ? null
+            : (String(rawPerm) as AgentAccountPermission);
+        const rec = this.agents.setAccountPermission(agentId, accountId, perm);
+        this.audit.log({
+          action: 'agent.grant',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          target: `${rec.id}:${accountId}`,
+          detail: `permission=${perm ?? 'default'}`,
+        });
+        return { id, ok: true, status: 'READY', data: { agent: rec } };
+      }
+
+      case 'agent.setDefaultPermission': {
+        const agentId = String(params.id ?? '');
+        const perm = String(params.permission ?? '') as AgentAccountPermission;
+        const rec = this.agents.setDefaultPermission(agentId, perm);
+        this.audit.log({
+          action: 'agent.setDefaultPermission',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          target: rec.id,
+          detail: `defaultPermission=${perm}`,
+        });
+        return { id, ok: true, status: 'READY', data: { agent: rec } };
+      }
+
+      case 'approval.list': {
+        return {
+          id,
+          ok: true,
+          status: 'READY',
+          data: this.approvals.list(Boolean(params.includeHistory)),
+        };
+      }
+
+      case 'approval.get': {
+        const reqObj = this.approvals.get(String(params.id ?? ''));
+        if (!reqObj) return { id, ok: false, status: 'ERROR', error: `Approval "${String(params.id ?? '')}" not found.` };
+        return { id, ok: true, status: 'READY', data: { approval: reqObj } };
+      }
+
+      case 'approval.approve': {
+        const approved = this.approvals.approve(String(params.id ?? ''), 'human-cli');
+        this.audit.log({
+          action: 'approval.approve',
+          risk: 'local',
+          status: 'ok',
+          agentId: approved.agentId,
+          sessionId: approved.sessionId,
+          cwd,
+          target: approved.id,
+          detail: approved.summary,
+        });
+        return { id, ok: true, status: 'READY', data: { approval: approved } };
+      }
+
+      case 'approval.deny': {
+        const denied = this.approvals.deny(
+          String(params.id ?? ''),
+          typeof params.reason === 'string' ? params.reason : 'Denied by user.',
+          'human-cli',
+        );
+        this.audit.log({
+          action: 'approval.deny',
+          risk: 'local',
+          status: 'ok',
+          agentId: denied.agentId,
+          sessionId: denied.sessionId,
+          cwd,
+          target: denied.id,
+          detail: denied.reason,
+        });
+        return { id, ok: true, status: 'READY', data: { approval: denied } };
+      }
+
+      case 'session.open': {
+        const accountId = typeof params.account === 'string' && params.account.trim() ? params.account.trim() : undefined;
+        let resolvedAccount: AccountRecord | null = null;
+        let targetProfile = profile;
+        let targetUrl = typeof params.url === 'string' && params.url.trim() ? params.url.trim() : undefined;
+
+        if (accountId) {
+          resolvedAccount = this.accounts.get(accountId);
+          if (!resolvedAccount) throw new Error(`Account "${accountId}" not found.`);
+          targetProfile = resolvedAccount.profile;
+          if (!targetUrl) targetUrl = resolvedAccount.consoleUrl;
+        } else {
+          resolvedAccount = this.accounts.findByProfile(targetProfile);
+        }
+
+        if (resolvedAccount) {
+          const denied = await this.enforceAccountAccess({
+            id,
+            caller,
+            account: resolvedAccount,
+            isWrite: false,
+            action: 'session.open',
+            target: resolvedAccount.id,
+            summary: `Open session lease on account ${resolvedAccount.id}`,
+            cwd,
+            profile: targetProfile,
+          });
+          if (denied) return denied;
+        }
+
+        const ttlMs = typeof params.ttl === 'string' ? parseDurationMs(params.ttl) : undefined;
+        const engine =
+          typeof params.engine === 'string'
+            ? (params.engine as BrowserEnginePreference)
+            : undefined;
+
+        const opened = await this.browsers.openLease({
+          agentId: caller.agentId,
+          profileName: targetProfile,
+          accountId: resolvedAccount?.id,
+          engine,
+          url: targetUrl,
+          ttlMs,
+          maxConcurrentForAgent: caller.agent?.maxConcurrentSessions ?? 6,
+        });
+
+        this.audit.log({
+          action: 'session.open',
+          risk: 'read',
+          status: 'ok',
+          agentId: caller.agentId,
+          sessionId: opened.lease.leaseId,
+          cwd,
+          profile: opened.lease.profile,
+          target: resolvedAccount?.id ?? opened.lease.profile,
+          url: opened.snap.url,
+          redactedCount: opened.snap.redactedCount,
+          detail: `engine=${opened.lease.engine}`,
+        });
+
+        return {
+          id,
+          ok: true,
+          status: opened.snap.status,
+          meta: {
+            lease_id: opened.lease.leaseId,
+            agent: caller.agentId,
+            profile: opened.lease.profile,
+            account: resolvedAccount?.id,
+            engine: opened.lease.engine,
+            snap_id: opened.snap.snapId,
+            url: opened.snap.url,
+            title: opened.snap.title,
+            redacted_count: opened.snap.redactedCount,
+          },
+          data: {
+            lease: opened.lease,
+            snap_id: opened.snap.snapId,
+            webmcp_tools: opened.snap.webmcpTools,
+            blocker: opened.snap.blocker,
+            oauth: opened.snap.oauthSummary,
+            untrusted_content: wrapUntrustedContent(opened.snap.content, `session:${opened.lease.leaseId}:${opened.snap.url}`),
+          },
+        };
+      }
+
+      case 'session.list': {
+        const list = this.browsers.listLeases(isAdminAuthenticated && params.all ? undefined : caller.agentId);
+        return { id, ok: true, status: 'READY', data: { leases: list, agentId: caller.agentId } };
+      }
+
+      case 'session.snap': {
+        const leaseId = String(params.leaseId ?? '');
+        const mode =
+          params.mode === 'full' || params.mode === 'compact' || params.mode === 'diff'
+            ? params.mode
+            : 'diff';
+        const info = this.browsers.getLeaseInfo(leaseId);
+        if (info?.accountId) {
+          const acct = this.accounts.get(info.accountId);
+          const denied = await this.enforceAccountAccess({
+            id,
+            caller,
+            account: acct,
+            isWrite: false,
+            action: 'session.snap',
+            target: info.accountId,
+            summary: `Snapshot lease ${leaseId}`,
+            sessionId: leaseId,
+            cwd,
+            profile: info.profile,
+          });
+          if (denied) return denied;
+        }
+        const res = await this.browsers.snapshotLease(leaseId, caller.agentId, {
+          mode,
+          allowAdmin: isAdminAuthenticated,
+        });
+        this.audit.log({
+          action: 'session.snap',
+          risk: 'read',
+          status: 'ok',
+          agentId: caller.agentId,
+          sessionId: leaseId,
+          cwd,
+          profile: res.lease.profile,
+          url: res.snap.url,
+          redactedCount: res.snap.redactedCount,
+          detail: `mode=${mode}`,
+        });
+        return {
+          id,
+          ok: true,
+          status: res.snap.status,
+          meta: {
+            lease_id: leaseId,
+            snap_id: res.snap.snapId,
+            url: res.snap.url,
+            title: res.snap.title,
+            mode,
+            redacted_count: res.snap.redactedCount,
+          },
+          data: {
+            lease: res.lease,
+            snap_id: res.snap.snapId,
+            diff: res.diff,
+            webmcp_tools: res.snap.webmcpTools,
+            blocker: res.snap.blocker,
+            oauth: res.snap.oauthSummary,
+            untrusted_content: wrapUntrustedContent(res.text, `session:${leaseId}:${res.snap.url}`),
+          },
+        };
+      }
+
+      case 'session.read': {
+        const leaseId = String(params.leaseId ?? '');
+        const format = params.format === 'snapshot' ? 'snapshot' : 'markdown';
+        const info = this.browsers.getLeaseInfo(leaseId);
+        if (info?.accountId) {
+          const acct = this.accounts.get(info.accountId);
+          const denied = await this.enforceAccountAccess({
+            id,
+            caller,
+            account: acct,
+            isWrite: false,
+            action: 'session.read',
+            target: info.accountId,
+            summary: `Read lease ${leaseId}`,
+            sessionId: leaseId,
+            cwd,
+            profile: info.profile,
+          });
+          if (denied) return denied;
+        }
+        const res = await this.browsers.readLease(leaseId, caller.agentId, {
+          format,
+          allowAdmin: isAdminAuthenticated,
+        });
+        this.audit.log({
+          action: 'session.read',
+          risk: 'read',
+          status: 'ok',
+          agentId: caller.agentId,
+          sessionId: leaseId,
+          cwd,
+          profile: res.lease.profile,
+          url: res.url,
+          redactedCount: res.redactedCount,
+          detail: `format=${format}`,
+        });
+        return {
+          id,
+          ok: true,
+          status: 'READY',
+          meta: { lease_id: leaseId, url: res.url, title: res.title, format, redacted_count: res.redactedCount },
+          data: {
+            ...res,
+            untrusted_content: wrapUntrustedContent(res.content, `read:${res.url}`),
+          },
+        };
+      }
+
+      case 'session.close': {
+        const leaseId = String(params.leaseId ?? '');
+        const closed = await this.browsers.closeLease(leaseId, caller.agentId, isAdminAuthenticated);
+        this.audit.log({
+          action: 'session.close',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          sessionId: leaseId,
+          cwd,
+        });
+        return { id, ok: true, status: 'READY', data: { leaseId, closed } };
+      }
+
+      case 'session.watch': {
+        const leaseId = String(params.leaseId ?? '');
+        const ttlMs = typeof params.ttl === 'string' ? parseDurationMs(params.ttl) : undefined;
+        const info = this.browsers.getLeaseInfo(leaseId);
+        const linkedAcct = info?.accountId ? this.accounts.get(info.accountId) : null;
+        const watchInfo = await this.browsers.startWatchOnLease(
+          leaseId,
+          caller.agentId,
+          ttlMs,
+          linkedAcct
+            ? {
+                accountLabel: linkedAcct.label,
+                onDone: () => {
+                  this.accounts.markSessionVerified(linkedAcct.id);
+                  this.audit.log({
+                    action: 'account.sessionVerified',
+                    risk: 'local',
+                    status: 'ok',
+                    agentId: caller.agentId,
+                    sessionId: leaseId,
+                    cwd,
+                    profile: linkedAcct.profile,
+                    target: linkedAcct.id,
+                  });
+                },
+              }
+            : undefined,
+          isAdminAuthenticated,
+        );
+        this.audit.log({
+          action: 'session.watch',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          sessionId: leaseId,
+          cwd,
+          detail: `port=${watchInfo.port}`,
+        });
+        return { id, ok: true, status: 'READY', data: watchInfo };
+      }
+
+      case 'session.waitHuman': {
+        const leaseId = String(params.leaseId ?? '');
+        const timeoutMs = typeof params.timeout === 'string' ? parseDurationMs(params.timeout) : undefined;
+        const pollMs = typeof params.pollMs === 'number' ? params.pollMs : undefined;
+        const res = await this.browsers.waitHumanOnLease(leaseId, caller.agentId, { timeoutMs, pollMs });
+        return { id, ok: res.cleared, status: res.status, data: res };
+      }
+
+      case 'read.url': {
+        const url = String(params.url ?? '').trim();
+        if (!url) throw new Error('read.url requires a target URL.');
+        const accountId = typeof params.account === 'string' && params.account.trim() ? params.account.trim() : undefined;
+        let resolvedAcct: AccountRecord | null = null;
+        let targetProfile = profile;
+        if (accountId) {
+          resolvedAcct = this.accounts.get(accountId);
+          if (!resolvedAcct) throw new Error(`Account "${accountId}" not found.`);
+          targetProfile = resolvedAcct.profile;
+          const denied = await this.enforceAccountAccess({
+            id,
+            caller,
+            account: resolvedAcct,
+            isWrite: false,
+            action: 'read.url',
+            target: resolvedAcct.id,
+            summary: `Read ${url} on account ${resolvedAcct.id}`,
+            cwd,
+            profile: targetProfile,
+          });
+          if (denied) return denied;
+        }
+        const format = params.format === 'snapshot' ? 'snapshot' : 'markdown';
+        const engine =
+          typeof params.engine === 'string'
+            ? (params.engine as BrowserEnginePreference)
+            : undefined;
+        const res = await this.browsers.quickRead({
+          agentId: caller.agentId,
+          url,
+          profileName: targetProfile,
+          accountId: resolvedAcct?.id,
+          engine,
+          format,
+        });
+        this.audit.log({
+          action: 'read.url',
+          risk: 'read',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          profile: targetProfile,
+          url: res.url,
+          redactedCount: res.redactedCount,
+          detail: `engine=${res.engine} format=${format}`,
+        });
+        return {
+          id,
+          ok: true,
+          status: 'READY',
+          meta: { url: res.url, title: res.title, engine: res.engine, format, redacted_count: res.redactedCount },
+          data: {
+            ...res,
+            untrusted_content: wrapUntrustedContent(res.content, `read:${res.url}`),
+          },
+        };
+      }
+
+      case 'exec.plan': {
+        const leaseId = String(params.leaseId ?? '');
+        const leaseInfo = this.browsers.getLeaseInfo(leaseId);
+        if (!leaseInfo) {
+          throw new Error(`Session lease "${leaseId}" not found or expired.`);
+        }
+        let steps: ExecPlanStep[];
+        if (typeof params.macro === 'string' && params.macro.trim()) {
+          const macroDef = this.browsers.getDistillStore().readMacro(params.macro.trim());
+          const vars =
+            params.vars && typeof params.vars === 'object'
+              ? (params.vars as Record<string, string>)
+              : {};
+          steps = validateExecPlan(instantiateMacroSteps(macroDef.steps, vars));
+        } else {
+          steps = validateExecPlan(params.plan);
+        }
+
+        const isWritePlan = planContainsWriteStep(steps);
+        const linkedAcct = leaseInfo.accountId
+          ? this.accounts.get(leaseInfo.accountId)
+          : this.accounts.findByProfile(leaseInfo.profile);
+        if (linkedAcct) {
+          const denied = await this.enforceAccountAccess({
+            id,
+            caller,
+            account: linkedAcct,
+            isWrite: isWritePlan,
+            action: 'exec.plan',
+            target: linkedAcct.id,
+            summary: `Exec ${steps.length}-step plan on ${linkedAcct.label} (${leaseInfo.url})`,
+            preview: summarizeExecPlanForApproval(steps),
+            sessionId: leaseId,
+            cwd,
+            profile: leaseInfo.profile,
+            noWait: Boolean(params.noWait),
+            approvalTimeoutMs:
+              typeof params.approvalTimeout === 'string'
+                ? parseDurationMs(params.approvalTimeout)
+                : undefined,
+          });
+          if (denied) return denied;
+        }
+
+        const returnMode: PlanReturnMode =
+          params.returnMode === 'full' ||
+          params.returnMode === 'markdown' ||
+          params.returnMode === 'none' ||
+          params.returnMode === 'diff'
+            ? params.returnMode
+            : 'diff';
+
+        const execRes = await this.browsers.execPlanOnLease(leaseId, caller.agentId, steps, {
+          returnMode,
+          cwd,
+          snapId: typeof params.snapId === 'string' ? params.snapId : undefined,
+        });
+
+        this.audit.log({
+          action: 'exec.plan',
+          risk: isWritePlan ? 'write' : 'read',
+          status:
+            execRes.status === 'BLOCKED_BY_POLICY'
+              ? 'blocked'
+              : execRes.status === 'HUMAN_ACTION_REQUIRED'
+                ? 'human_required'
+                : execRes.status === 'OAUTH_CONSENT'
+                  ? 'oauth_consent'
+                  : execRes.ok
+                    ? 'ok'
+                    : 'error',
+          agentId: caller.agentId,
+          sessionId: leaseId,
+          cwd,
+          profile: execRes.profile,
+          target: linkedAcct?.id ?? leaseId,
+          url: execRes.url,
+          redactedCount: execRes.redactedCount,
+          detail: `completed=${execRes.completedSteps}/${execRes.totalSteps}${execRes.error ? ` err=${execRes.error}` : ''}`,
+        });
+
+        const untrustedPayload = execRes.markdown
+          ? wrapUntrustedContent(execRes.markdown, `exec:${leaseId}:${execRes.url}`)
+          : execRes.delta
+            ? wrapUntrustedContent(execRes.delta.text, `exec:${leaseId}:${execRes.url}`)
+            : undefined;
+
+        return {
+          id,
+          ok: execRes.ok,
+          status: execRes.status,
+          meta: {
+            lease_id: leaseId,
+            snap_id: execRes.snapId,
+            url: execRes.url,
+            title: execRes.title,
+            completed_steps: execRes.completedSteps,
+            total_steps: execRes.totalSteps,
+            redacted_count: execRes.redactedCount,
+          },
+          data: {
+            ...execRes,
+            untrusted_content: untrustedPayload,
+          },
+          error: execRes.error,
+        };
+      }
+
+      case 'webmcp.list': {
+        const leaseId = String(params.leaseId ?? '');
+        const res = await this.browsers.webmcpListLease(leaseId, caller.agentId, isAdminAuthenticated);
+        return { id, ok: true, status: 'READY', data: res };
+      }
+
+      case 'webmcp.call': {
+        const leaseId = String(params.leaseId ?? '');
+        const toolName = String(params.tool ?? '');
+        const args =
+          params.args && typeof params.args === 'object'
+            ? (params.args as Record<string, unknown>)
+            : {};
+        const leaseInfo = this.browsers.getLeaseInfo(leaseId);
+        if (!leaseInfo) throw new Error(`Session lease "${leaseId}" not found.`);
+
+        // Check if tool is declared readOnly to determine read vs write governance
+        const listed = await this.browsers.webmcpListLease(leaseId, caller.agentId, isAdminAuthenticated);
+        const toolSpec = listed.tools.find((t) => t.name === toolName);
+        const isWriteTool = !toolSpec?.readOnly;
+
+        const linkedAcct = leaseInfo.accountId
+          ? this.accounts.get(leaseInfo.accountId)
+          : this.accounts.findByProfile(leaseInfo.profile);
+        if (linkedAcct) {
+          const denied = await this.enforceAccountAccess({
+            id,
+            caller,
+            account: linkedAcct,
+            isWrite: isWriteTool,
+            action: `webmcp.${toolName}`,
+            target: linkedAcct.id,
+            summary: `WebMCP call ${toolName}(${Object.keys(args).join(', ')}) on ${leaseInfo.url}`,
+            preview: JSON.stringify(args, null, 2),
+            sessionId: leaseId,
+            cwd,
+            profile: leaseInfo.profile,
+            noWait: Boolean(params.noWait),
+          });
+          if (denied) return denied;
+        }
+
+        const res = await this.browsers.webmcpCallLease(leaseId, caller.agentId, toolName, args);
+        this.audit.log({
+          action: `webmcp.${toolName}`,
+          risk: isWriteTool ? 'write' : 'read',
+          status: res.ok ? 'ok' : 'error',
+          agentId: caller.agentId,
+          sessionId: leaseId,
+          cwd,
+          profile: leaseInfo.profile,
+          target: toolName,
+          redactedCount: res.redactedCount,
+        });
+        return {
+          id,
+          ok: res.ok,
+          status: res.ok ? 'READY' : 'ERROR',
+          meta: { lease_id: leaseId, snap_id: res.snapId, source: res.source },
+          data: {
+            ...res,
+            untrusted_content: wrapUntrustedContent(
+              res.delta ? `${res.text}\n\n${res.delta.text}` : res.text,
+              `webmcp:${toolName}`,
+            ),
+          },
+          error: res.error,
+        };
+      }
+
+      case 'distill.start': {
+        const leaseId = String(params.leaseId ?? '');
+        const res = await this.browsers.distillStartLease(leaseId, caller.agentId);
+        this.audit.log({
+          action: 'distill.start',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          sessionId: leaseId,
+          cwd,
+        });
+        return { id, ok: true, status: 'READY', data: res };
+      }
+
+      case 'distill.stop': {
+        const leaseId = String(params.leaseId ?? '');
+        const name = String(params.name ?? '');
+        const kind = params.kind === 'macro' ? 'macro' : 'api';
+        const res = await this.browsers.distillStopLease(leaseId, caller.agentId, { name, kind });
+        this.audit.log({
+          action: 'distill.stop',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          sessionId: leaseId,
+          cwd,
+          target: name,
+          detail: `kind=${kind} exchanges=${res.capturedExchanges} steps=${res.recordedSteps}`,
+        });
+        return { id, ok: true, status: 'READY', data: res };
+      }
+
+      case 'distill.list': {
+        const store = this.browsers.getDistillStore();
+        return {
+          id,
+          ok: true,
+          status: 'READY',
+          data: {
+            drafts: store.listDrafts(),
+            macros: store.listMacros(),
+          },
+        };
+      }
+
+      case 'distill.readDraft': {
+        const data = this.browsers.getDistillStore().readDraft(String(params.name ?? ''));
+        return { id, ok: true, status: 'READY', data };
+      }
+
+      case 'distill.approveDraft': {
+        const name = String(params.name ?? '');
+        const overrideYaml = typeof params.content === 'string' ? params.content : undefined;
+        const saved = this.browsers.getDistillStore().approveApiDraft(name, this.connectors, overrideYaml);
+        this.audit.log({
+          action: 'distill.approveDraft',
+          risk: 'local',
+          status: 'ok',
+          agentId: caller.agentId,
+          cwd,
+          target: saved.connectorName,
+          detail: `installed=${saved.filename}`,
+        });
+        return { id, ok: true, status: 'READY', data: saved };
+      }
+
+      case 'distill.discardDraft': {
+        const name = String(params.name ?? '');
+        const deleted = this.browsers.getDistillStore().discardDraft(name);
+        return { id, ok: true, status: 'READY', data: { name, deleted } };
+      }
+
+      case 'distill.deleteMacro': {
+        const name = String(params.name ?? '');
+        const deleted = this.browsers.getDistillStore().deleteMacro(name);
+        return { id, ok: true, status: 'READY', data: { name, deleted } };
       }
 
       default:

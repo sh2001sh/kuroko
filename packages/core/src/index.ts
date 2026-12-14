@@ -5,4 +5,5 @@ export * from './redactor.js';
 export * from './audit.js';
 export * from './context.js';
 export * from './accounts.js';
+export * from './agents.js';
 export * from './ipc.js';

@@ -63,9 +63,9 @@ fs.copyFileSync(path.join(rootDir, 'LICENSE'), path.join(outDir, 'LICENSE'));
 // 4. Emit clean publishable package.json for kuroko-cli
 const releasePkg = {
   name: 'kuroko-cli',
-  version: rootPkg.version || '0.2.1',
+  version: rootPkg.version || '1.0.0',
   description:
-    'Local-first user-to-harness identity, permission, zero-plaintext secret vault & isolated browser runtime for Coding Agents (Claude Code, Codex, DeepSeek Harness). Zero MCP.',
+    'Authenticated AI-Native Browser Runtime, zero-plaintext secret vault & multi-agent control plane for Coding Agents (Claude Code, Codex, DeepSeek Harness). Per-Tab Leases, atomic batch exec, WebMCP, Web-to-API distiller & Lightpanda support. Zero MCP.',
   license: 'MIT',
   type: 'module',
   engines: {
@@ -77,8 +77,12 @@ const releasePkg = {
   files: ['dist/', 'skills/', 'recipes/', 'README.md', 'LICENSE'],
   keywords: [
     'kuroko',
+    'ai-browser',
     'ai-agent',
     'coding-agent',
+    'webmcp',
+    'lightpanda',
+    'multi-agent',
     'claude-code',
     'codex',
     'deepseek-harness',

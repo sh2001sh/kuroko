@@ -44,6 +44,14 @@ export interface SnapshotRefEntry {
   isSensitiveContext: boolean;
 }
 
+export interface WebMcpToolSummary {
+  name: string;
+  description: string;
+  source: 'native' | 'form-synth';
+  readOnly?: boolean;
+  requiredParams?: string[];
+}
+
 export interface SnapshotData {
   snapId: string;
   url: string;
@@ -54,8 +62,22 @@ export interface SnapshotData {
   frameCount: number;
   oauthSummary?: { host: string; scopes: string[] };
   blocker?: { kind: string; detail: string };
+  webmcpTools?: WebMcpToolSummary[];
   content: string;
   refs: Map<string, SnapshotRefEntry>;
+}
+
+export interface SnapshotDiffResult {
+  mode: 'full' | 'diff';
+  changed: boolean;
+  fromSnapId?: string;
+  toSnapId: string;
+  urlChanged: boolean;
+  titleChanged: boolean;
+  addedCount: number;
+  changedCount: number;
+  removedCount: number;
+  text: string;
 }
 
 const INTERACTIVE_ROLES = new Set([
@@ -264,6 +286,7 @@ export async function captureProtectedSnapshot(options: {
   stripQueryParams: string[];
   extraFrameSessions?: Array<{ sessionId: string; url: string }>;
   urlPolicyOptions?: UrlPolicyOptions;
+  webmcpTools?: WebMcpToolSummary[];
 }): Promise<SnapshotData> {
   const {
     cdp,
@@ -273,6 +296,7 @@ export async function captureProtectedSnapshot(options: {
     stripQueryParams,
     extraFrameSessions = [],
     urlPolicyOptions,
+    webmcpTools,
   } = options;
 
   // Gather current page URL, frame tree, and child frames (for CAPTCHA & iframe penetration)
@@ -470,6 +494,16 @@ export async function captureProtectedSnapshot(options: {
   } else if (status === 'HUMAN_ACTION_REQUIRED' && blocker) {
     bannerLines.push(`[HUMAN_ACTION_REQUIRED] kind=${blocker.kind} detail=${blocker.detail}`);
   }
+  if (webmcpTools && webmcpTools.length > 0) {
+    const summary = webmcpTools
+      .slice(0, 12)
+      .map(
+        (t) =>
+          `${t.name}(${(t.requiredParams ?? []).join(', ')})[${t.source}${t.readOnly ? ',ro' : ''}]`,
+      )
+      .join(' | ');
+    bannerLines.push(`[WEBMCP_TOOLS] ${summary}`);
+  }
 
   const safeTitle = redactor.redactText(pageTitle, { placeholderMode: 'simple' }).text;
   const content = [...bannerLines, ...lines].join('\n');
@@ -484,7 +518,308 @@ export async function captureProtectedSnapshot(options: {
     frameCount: 1 + frameIndex,
     oauthSummary,
     blocker,
+    webmcpTools: webmcpTools && webmcpTools.length > 0 ? webmcpTools : undefined,
     content,
     refs,
+  };
+}
+
+/**
+ * Compact view: keeps only banners, interactive @refs, headings, alerts, and status lines.
+ */
+export function formatCompactSnapshot(snap: SnapshotData): string {
+  const lines = snap.content.split(/\r?\n/);
+  const kept = lines.filter(
+    (line) =>
+      line.startsWith('[') ||
+      line.startsWith('--- iframe') ||
+      line.startsWith('@') ||
+      /^\[(heading|alert|status)\b/i.test(line),
+  );
+  if (
+    snap.webmcpTools &&
+    snap.webmcpTools.length > 0 &&
+    !kept.some((line) => line.startsWith('[WEBMCP_TOOLS]'))
+  ) {
+    kept.unshift(
+      `[WEBMCP_TOOLS] ${snap.webmcpTools
+        .map((t) => `${t.name}(${t.source}${t.readOnly ? ',ro' : ''})`)
+        .join(', ')}`,
+    );
+  }
+  return kept.join('\n') || '(empty interactive snapshot)';
+}
+
+/**
+ * Computes a compact semantic diff between two snapshots to minimize LLM context token usage.
+ * Falls back to full snapshot when navigating to a different URL or when there is no prior snapshot.
+ */
+export function computeSnapshotDiff(
+  prev: SnapshotData | undefined,
+  next: SnapshotData,
+  options: { compact?: boolean } = {},
+): SnapshotDiffResult {
+  const formatLine = (s: SnapshotData) => (options.compact ? formatCompactSnapshot(s) : s.content);
+
+  if (!prev) {
+    return {
+      mode: 'full',
+      changed: true,
+      toSnapId: next.snapId,
+      urlChanged: true,
+      titleChanged: true,
+      addedCount: next.refs.size,
+      changedCount: 0,
+      removedCount: 0,
+      text: formatLine(next),
+    };
+  }
+
+  const urlChanged = prev.rawUrl !== next.rawUrl;
+  const titleChanged = prev.title !== next.title;
+  const statusChanged = prev.status !== next.status;
+
+  // Different page path -> emit full snapshot so the agent has complete orientation
+  let samePage = !urlChanged;
+  if (urlChanged) {
+    try {
+      const a = new URL(prev.rawUrl);
+      const b = new URL(next.rawUrl);
+      samePage = a.origin === b.origin && a.pathname === b.pathname;
+    } catch {
+      samePage = false;
+    }
+  }
+  if (!samePage) {
+    return {
+      mode: 'full',
+      changed: true,
+      fromSnapId: prev.snapId,
+      toSnapId: next.snapId,
+      urlChanged: true,
+      titleChanged,
+      addedCount: next.refs.size,
+      changedCount: 0,
+      removedCount: prev.refs.size,
+      text: `[NAVIGATED] ${prev.url} -> ${next.url}\n${formatLine(next)}`,
+    };
+  }
+
+  const prevLines = formatLine(prev).split(/\r?\n/).filter(Boolean);
+  const nextLines = formatLine(next).split(/\r?\n/).filter(Boolean);
+
+  // Semantic matching for @ref lines by (role + label + frameId) and exact line matching for text lines
+  const prevRefBySig = new Map<string, { ref: string; value?: string; line: string }>();
+  const nextRefBySig = new Map<string, { ref: string; value?: string; line: string }>();
+  const parseRefLine = (line: string): { ref: string; sig: string; value?: string } | null => {
+    const m = /^(@(?:f\d+:)?e\d+)\s+\[([^\]]+)\]\s+"([^"]*)"(?:\s+value="([^"]*)")?/.exec(line);
+    if (!m) return null;
+    const framePrefix = m[1]!.includes(':') ? m[1]!.split(':')[0] : '@';
+    return {
+      ref: m[1]!,
+      sig: `${framePrefix}|${m[2]}|${m[3]}`,
+      value: m[4],
+    };
+  };
+
+  const prevNonRef = new Set<string>();
+  const nextNonRef = new Set<string>();
+  for (const l of prevLines) {
+    const p = parseRefLine(l);
+    if (p) prevRefBySig.set(p.sig, { ref: p.ref, value: p.value, line: l });
+    else prevNonRef.add(l);
+  }
+  for (const l of nextLines) {
+    const p = parseRefLine(l);
+    if (p) nextRefBySig.set(p.sig, { ref: p.ref, value: p.value, line: l });
+    else nextNonRef.add(l);
+  }
+
+  const diffLines: string[] = [];
+  if (statusChanged) diffLines.push(`[STATUS] ${prev.status} -> ${next.status}`);
+  if (urlChanged) diffLines.push(`[URL] ${next.url}`);
+  if (titleChanged) diffLines.push(`[TITLE] ${next.title}`);
+
+  let addedCount = 0;
+  let changedCount = 0;
+  let removedCount = 0;
+
+  for (const [sig, cur] of nextRefBySig.entries()) {
+    const old = prevRefBySig.get(sig);
+    if (!old) {
+      diffLines.push(`+ ${cur.line}`);
+      addedCount++;
+    } else if (old.value !== cur.value || old.ref !== cur.ref) {
+      diffLines.push(`~ ${cur.line}`);
+      changedCount++;
+    }
+  }
+  for (const [sig, old] of prevRefBySig.entries()) {
+    if (!nextRefBySig.has(sig)) {
+      diffLines.push(`- ${old.line}`);
+      removedCount++;
+    }
+  }
+  for (const l of nextNonRef) {
+    if (!prevNonRef.has(l)) {
+      diffLines.push(`+ ${l}`);
+      addedCount++;
+    }
+  }
+  for (const l of prevNonRef) {
+    if (!nextNonRef.has(l)) {
+      diffLines.push(`- ${l}`);
+      removedCount++;
+    }
+  }
+
+  const changed = diffLines.length > 0;
+  const header = `[SNAPSHOT_DIFF ${prev.snapId} -> ${next.snapId} | +${addedCount} ~${changedCount} -${removedCount}]`;
+  return {
+    mode: 'diff',
+    changed,
+    fromSnapId: prev.snapId,
+    toSnapId: next.snapId,
+    urlChanged,
+    titleChanged,
+    addedCount,
+    changedCount,
+    removedCount,
+    text: changed ? `${header}\n${diffLines.join('\n')}` : `${header}\n(no semantic changes)`,
+  };
+}
+
+/**
+ * Readability-style main content extractor: converts the visible semantic body of a page
+ * into clean Markdown while stripping navigation/ads/scripts and running SecretRedactor.
+ */
+export async function extractReadableMarkdown(options: {
+  cdp: CdpClient;
+  sessionId: string;
+  policy: KurokoPolicy;
+  stripQueryParams: string[];
+  maxChars?: number;
+}): Promise<{
+  url: string;
+  rawUrl: string;
+  title: string;
+  markdown: string;
+  redactedCount: number;
+  truncated: boolean;
+}> {
+  const { cdp, sessionId, policy, stripQueryParams, maxChars = 48_000 } = options;
+  const evalRes = await cdp.send<{
+    result?: { value?: { url: string; title: string; markdown: string } };
+  }>(
+    'Runtime.evaluate',
+    {
+      returnByValue: true,
+      expression: `(() => {
+        const SKIP_TAGS = new Set(['SCRIPT','STYLE','NOSCRIPT','SVG','CANVAS','IFRAME','TEMPLATE','HEAD','META','LINK']);
+        const CHROME_TAGS = new Set(['NAV','ASIDE','FOOTER']);
+        const root = document.querySelector('main, article, [role="main"]') || document.body;
+        const out = [];
+        const isHidden = (el) => {
+          if (!el || el.nodeType !== 1) return false;
+          if (el.hidden || el.getAttribute('aria-hidden') === 'true') return true;
+          try {
+            const st = getComputedStyle(el);
+            return st.display === 'none' || st.visibility === 'hidden';
+          } catch { return false; }
+        };
+        const inlineText = (node) => {
+          if (!node) return '';
+          if (node.nodeType === 3) return (node.nodeValue || '').replace(/\\s+/g, ' ');
+          if (node.nodeType !== 1) return '';
+          const tag = node.tagName;
+          if (SKIP_TAGS.has(tag) || isHidden(node)) return '';
+          if (tag === 'CODE') return '\`' + (node.textContent || '').trim() + '\`';
+          if (tag === 'A') {
+            const href = node.getAttribute('href') || '';
+            const txt = (node.textContent || '').replace(/\\s+/g, ' ').trim();
+            if (!txt) return '';
+            if (href && /^https?:\\/\\//i.test(href)) return '[' + txt + '](' + href + ')';
+            return txt;
+          }
+          if (tag === 'BR') return '\\n';
+          let acc = '';
+          for (const ch of node.childNodes) acc += inlineText(ch);
+          return acc;
+        };
+        const walk = (node) => {
+          if (!node) return;
+          if (node.nodeType === 3) {
+            const t = (node.nodeValue || '').replace(/\\s+/g, ' ').trim();
+            if (t) out.push(t);
+            return;
+          }
+          if (node.nodeType !== 1) return;
+          const tag = node.tagName;
+          if (SKIP_TAGS.has(tag) || isHidden(node)) return;
+          if (root === document.body && CHROME_TAGS.has(tag)) return;
+          if (/^H[1-6]$/.test(tag)) {
+            const lvl = Number(tag[1]);
+            const txt = inlineText(node).trim();
+            if (txt) out.push('#'.repeat(lvl) + ' ' + txt);
+            return;
+          }
+          if (tag === 'PRE') {
+            const code = (node.textContent || '').trim();
+            if (code) out.push('\`\`\`\\n' + code + '\\n\`\`\`');
+            return;
+          }
+          if (tag === 'LI') {
+            const txt = inlineText(node).trim();
+            if (txt) out.push('- ' + txt);
+            return;
+          }
+          if (tag === 'P' || tag === 'BLOCKQUOTE') {
+            const txt = inlineText(node).trim();
+            if (txt) out.push(tag === 'BLOCKQUOTE' ? '> ' + txt : txt);
+            return;
+          }
+          if (tag === 'TR') {
+            const cells = Array.from(node.querySelectorAll('th,td')).map((c) => inlineText(c).trim());
+            if (cells.some(Boolean)) out.push('| ' + cells.join(' | ') + ' |');
+            return;
+          }
+          if (tag === 'INPUT' || tag === 'TEXTAREA') {
+            if (node.type === 'password') return;
+            const val = (node.value || '').trim();
+            const lbl = node.getAttribute('aria-label') || node.getAttribute('placeholder') || node.name || '';
+            if (val) out.push((lbl ? lbl + ': ' : '') + val);
+            return;
+          }
+          for (const ch of node.childNodes) walk(ch);
+        };
+        if (root) walk(root);
+        return {
+          url: location.href,
+          title: document.title || '',
+          markdown: out.join('\\n\\n').replace(/\\n{3,}/g, '\\n\\n').trim(),
+        };
+      })()`,
+    },
+    sessionId,
+    10_000,
+  );
+
+  const val = evalRes.result?.value ?? { url: 'about:blank', title: '', markdown: '' };
+  const rawUrl = val.url || 'about:blank';
+  const safeUrl = redactUrl(rawUrl, stripQueryParams);
+  const redactor = new SecretRedactor(policy);
+  const safeTitle = redactor.redactText(val.title || '', { placeholderMode: 'simple' });
+  const truncated = val.markdown.length > maxChars;
+  const bodySlice = truncated ? val.markdown.slice(0, maxChars) : val.markdown;
+  const safeBody = redactor.redactText(bodySlice, { placeholderMode: 'detailed' });
+
+  const header = `# ${safeTitle.text || safeUrl}\nSource: ${safeUrl}\n\n`;
+  return {
+    url: safeUrl,
+    rawUrl,
+    title: safeTitle.text,
+    markdown: `${header}${safeBody.text}${truncated ? '\n\n...(truncated)' : ''}`,
+    redactedCount: safeTitle.redactedCount + safeBody.redactedCount,
+    truncated,
   };
 }

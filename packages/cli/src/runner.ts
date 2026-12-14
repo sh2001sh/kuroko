@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   AccountManager,
+  AgentManager,
   AuditLogger,
   checkEnvWritePolicy,
   loadConfig,
   loadPolicy,
+  resolveEffectiveAccountPermission,
   SecretRedactor,
   type KurokoConfig,
   type KurokoPaths,
@@ -96,7 +98,40 @@ async function enforceLocalSecretGuards(options: {
 }): Promise<void> {
   const { paths, config, audit, action, vaultKeys, cwd, target, requireAutonomousForAccount } = options;
 
-  // 1. Global Kill-Switch check
+  // 1. Agent identity + Global / Per-Agent Kill-Switch check
+  const agentMgr = new AgentManager(paths);
+  const caller = agentMgr.resolveCallerIdentity(
+    process.env.KUROKO_AGENT_TOKEN,
+    Boolean(config.permissions.require_agent_token),
+  );
+  if (caller.authError) {
+    const reason = `[AGENT_AUTH_REQUIRED] ${caller.authError}`;
+    audit.log({
+      action,
+      risk: action === 'run' ? 'exec' : 'write',
+      status: 'blocked',
+      agentId: 'anonymous',
+      cwd,
+      keyName: vaultKeys.join(','),
+      target,
+      detail: reason,
+    });
+    throw new Error(reason);
+  }
+  if (caller.agent?.paused) {
+    const reason = `[BLOCKED_BY_POLICY] Agent "${caller.agentId}" is individually paused by the user.`;
+    audit.log({
+      action,
+      risk: action === 'run' ? 'exec' : 'write',
+      status: 'blocked',
+      agentId: caller.agentId,
+      cwd,
+      keyName: vaultKeys.join(','),
+      target,
+      detail: reason,
+    });
+    throw new Error(reason);
+  }
   if (config.permissions.agent_paused) {
     const reason =
       '[BLOCKED_BY_POLICY] Agent access is currently paused by the user (Global Kill-Switch active). Ask the user to resume in kuroko ui or interactive terminal.';
@@ -104,6 +139,7 @@ async function enforceLocalSecretGuards(options: {
       action,
       risk: action === 'run' ? 'exec' : 'write',
       status: 'blocked',
+      agentId: caller.agentId,
       cwd,
       keyName: vaultKeys.join(','),
       target,
@@ -120,6 +156,7 @@ async function enforceLocalSecretGuards(options: {
       action,
       risk: action === 'run' ? 'exec' : 'write',
       status: 'blocked',
+      agentId: caller.agentId,
       cwd,
       keyName: vaultKeys.join(','),
       target,
@@ -128,19 +165,27 @@ async function enforceLocalSecretGuards(options: {
     throw new Error(reason);
   }
 
-  // 3. Per-Account permission check for every vault key tied to an account
+  // 3. Per-Account × Agent effective permission check for every vault key tied to an account
   const accounts = new AccountManager(paths).list();
   for (const key of vaultKeys) {
     const linked = accounts.find(
       (a) => a.vaultKeys.apiKey === key || a.vaultKeys.password === key || a.vaultKeys.totp === key,
     );
     if (!linked) continue;
-    if (linked.permission === 'paused') {
-      const reason = `[BLOCKED_BY_POLICY] Account "${linked.label}" (${linked.id}) is paused. Secret "${key}" cannot be used while paused.`;
+    const effPerm = resolveEffectiveAccountPermission({
+      globalPaused: Boolean(config.permissions.agent_paused),
+      caller,
+      account: linked,
+    });
+    if (effPerm === 'paused') {
+      const reason = caller.isAnonymous
+        ? `[AGENT_AUTH_REQUIRED] Registered agents exist: accessing secret "${key}" for account "${linked.id}" requires KUROKO_AGENT_TOKEN.`
+        : `[BLOCKED_BY_POLICY] Account "${linked.label}" (${linked.id}) is paused for agent "${caller.agentId}". Secret "${key}" cannot be used.`;
       audit.log({
         action,
         risk: action === 'run' ? 'exec' : 'write',
         status: 'blocked',
+        agentId: caller.agentId,
         cwd,
         keyName: key,
         target: linked.id,
@@ -148,12 +193,13 @@ async function enforceLocalSecretGuards(options: {
       });
       throw new Error(reason);
     }
-    if (requireAutonomousForAccount && linked.permission !== 'autonomous') {
-      const reason = `[BLOCKED_BY_POLICY] Account "${linked.label}" (${linked.id}) has permission="${linked.permission}". Operation "${action}" requires "autonomous" permission.`;
+    if (requireAutonomousForAccount && effPerm !== 'autonomous') {
+      const reason = `[BLOCKED_BY_POLICY] Effective permission for agent "${caller.agentId}" on account "${linked.label}" (${linked.id}) is "${effPerm}". Operation "${action}" requires "autonomous" permission.`;
       audit.log({
         action,
         risk: 'write',
         status: 'blocked',
+        agentId: caller.agentId,
         cwd,
         keyName: key,
         target: linked.id,

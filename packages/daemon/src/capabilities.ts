@@ -5,10 +5,13 @@ import { fileURLToPath } from 'node:url';
 import {
   AccountManager,
   ContextManager,
+  resolveEffectiveAccountPermission,
   type AccountPermissionLevel,
   type AccountRecord,
+  type BrowserEnginePreference,
   type KurokoConfig,
   type KurokoPaths,
+  type ResolvedCallerIdentity,
 } from '@kuroko/core';
 import type { ConnectorRegistry } from '@kuroko/connectors';
 import type { VaultProvider } from '@kuroko/vault';
@@ -36,6 +39,20 @@ export interface EnrichedAccountCapability {
 export interface CapabilitiesSnapshot {
   agentPaused: boolean;
   permissionMode: 'standard' | 'yolo';
+  caller?: {
+    agentId: string;
+    isRegistered: boolean;
+    isAnonymous: boolean;
+    isDefaultLocal: boolean;
+    paused: boolean;
+  };
+  engines?: {
+    defaultEngine: BrowserEnginePreference;
+    aiLiteMode: boolean;
+    stealth: boolean;
+    lightpandaAvailable: boolean;
+  };
+  activeLeases?: number;
   accounts: EnrichedAccountCapability[];
   mailOtp: {
     enabled: boolean;
@@ -155,23 +172,32 @@ export async function buildCapabilitiesSnapshot(options: {
   contexts: ContextManager;
   vault: VaultProvider;
   connectors: ConnectorRegistry;
+  caller?: ResolvedCallerIdentity;
+  lightpandaAvailable?: boolean;
+  activeLeases?: number;
   cwd?: string;
   includePaused?: boolean;
 }): Promise<CapabilitiesSnapshot> {
-  const { config, accounts, contexts, vault, connectors, cwd, includePaused } = options;
+  const { config, accounts, contexts, vault, connectors, caller, cwd, includePaused } = options;
   const vaultMeta = await vault.listMeta();
   const vaultKeySet = new Set(vaultMeta.map((m) => m.key));
 
   const allAccounts = accounts.list();
-  const visibleAccounts = includePaused
-    ? allAccounts
-    : allAccounts.filter((a) => a.permission !== 'paused');
-
   const enriched: EnrichedAccountCapability[] = [];
   const linkedPluginNames = new Set<string>();
-  for (const a of visibleAccounts) {
+  for (const a of allAccounts) {
+    const effPerm = caller
+      ? resolveEffectiveAccountPermission({
+          globalPaused: Boolean(config.permissions.agent_paused),
+          caller,
+          account: a,
+        })
+      : a.permission;
+    if (!includePaused && effPerm === 'paused') continue;
     if (a.pluginName) linkedPluginNames.add(a.pluginName);
-    enriched.push(await enrichAccount(a, vaultKeySet, connectors));
+    const item = await enrichAccount(a, vaultKeySet, connectors);
+    item.permission = effPerm;
+    enriched.push(item);
   }
 
   const effCtx = contexts.resolveEffectiveState(config.browser.default_profile, cwd);
@@ -185,6 +211,22 @@ export async function buildCapabilitiesSnapshot(options: {
   return {
     agentPaused: Boolean(config.permissions.agent_paused),
     permissionMode: config.permissions.mode,
+    caller: caller
+      ? {
+          agentId: caller.agentId,
+          isRegistered: caller.isRegistered,
+          isAnonymous: caller.isAnonymous,
+          isDefaultLocal: caller.isDefaultLocal,
+          paused: Boolean(caller.agent?.paused),
+        }
+      : undefined,
+    engines: {
+      defaultEngine: config.browser.engine ?? 'auto',
+      aiLiteMode: config.browser.ai_lite_mode ?? true,
+      stealth: config.browser.stealth ?? true,
+      lightpandaAvailable: Boolean(options.lightpandaAvailable),
+    },
+    activeLeases: options.activeLeases,
     accounts: enriched,
     mailOtp: {
       enabled: mailProvider !== 'none',

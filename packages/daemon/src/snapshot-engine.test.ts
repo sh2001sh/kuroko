@@ -3,7 +3,12 @@ import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { DEFAULT_POLICY } from '@kuroko/core';
 import { CdpClient } from './cdp-client.js';
-import { captureProtectedSnapshot } from './snapshot-engine.js';
+import {
+  captureProtectedSnapshot,
+  computeSnapshotDiff,
+  formatCompactSnapshot,
+  type SnapshotData,
+} from './snapshot-engine.js';
 
 async function createMockCdp(
   handler: (method: string, params: Record<string, unknown>, sessionId?: string) => Record<string, unknown>,
@@ -193,5 +198,111 @@ describe('@kuroko/daemon Snapshot Shield engine', () => {
     } finally {
       cdpOAuth.close();
     }
+  });
+
+  it('computes incremental Snapshot Diff, falls back to full on navigation, formats compact snapshots & renders WebMCP banner', async () => {
+    const baseRefMap = new Map<string, SnapshotData['refs'] extends Map<string, infer V> ? V : never>();
+    baseRefMap.set('@e1', {
+      ref: '@e1',
+      backendDOMNodeId: 10,
+      role: 'textbox',
+      name: 'Search',
+      redactedName: 'Search',
+      redactedValue: '',
+      isReadonly: false,
+      isRedacted: false,
+      isSensitiveContext: false,
+      frameId: 'MAIN',
+      sessionId: 'S',
+    });
+    baseRefMap.set('@e2', {
+      ref: '@e2',
+      backendDOMNodeId: 11,
+      role: 'button',
+      name: 'Submit',
+      redactedName: 'Submit',
+      isReadonly: false,
+      isRedacted: false,
+      isSensitiveContext: false,
+      frameId: 'MAIN',
+      sessionId: 'S',
+    });
+
+    const prevSnap: SnapshotData = {
+      snapId: 'snap_1',
+      status: 'READY',
+      url: 'https://app.example.com/list',
+      rawUrl: 'https://app.example.com/list',
+      title: 'Items',
+      content: 'Page: Items\nURL: https://app.example.com/list\n@e1 [textbox] "Search"\n@e2 [button] "Submit"',
+      refs: baseRefMap,
+      redactedCount: 0,
+      frameCount: 1,
+    };
+
+    const nextRefMap = new Map(baseRefMap);
+    nextRefMap.set('@e1', {
+      ref: '@e1',
+      backendDOMNodeId: 10,
+      role: 'textbox',
+      name: 'Search',
+      redactedName: 'Search',
+      redactedValue: 'kuroko',
+      isReadonly: false,
+      isRedacted: false,
+      isSensitiveContext: false,
+      frameId: 'MAIN',
+      sessionId: 'S',
+    });
+    nextRefMap.set('@e3', {
+      ref: '@e3',
+      backendDOMNodeId: 12,
+      role: 'link',
+      name: 'Result Row 1',
+      redactedName: 'Result Row 1',
+      isReadonly: false,
+      isRedacted: false,
+      isSensitiveContext: false,
+      frameId: 'MAIN',
+      sessionId: 'S',
+    });
+
+    const nextSnap: SnapshotData = {
+      ...prevSnap,
+      snapId: 'snap_2',
+      content:
+        'Page: Items\nURL: https://app.example.com/list\n@e1 [textbox] "Search" value="kuroko"\n@e2 [button] "Submit"\n@e3 [link] "Result Row 1"',
+      refs: nextRefMap,
+      webmcpTools: [{ name: 'search_items', description: 'Search catalog', source: 'native', readOnly: true }],
+    };
+
+    // Same-URL diff produces compact delta with +added and ~changed
+    const diff = computeSnapshotDiff(prevSnap, nextSnap);
+    assert.equal(diff.mode, 'diff');
+    assert.equal(diff.changed, true);
+    assert.equal(diff.addedCount, 1);
+    assert.equal(diff.changedCount, 1);
+    assert.equal(diff.removedCount, 0);
+    assert.ok(diff.text.includes('Result Row 1'), diff.text);
+    assert.ok(diff.text.includes('kuroko'), diff.text);
+    assert.ok(!diff.text.includes('Submit'), 'Unchanged button should be omitted in compact diff');
+
+    // URL navigation falls back to full mode automatically
+    const navigatedSnap: SnapshotData = {
+      ...nextSnap,
+      snapId: 'snap_3',
+      url: 'https://app.example.com/detail/1',
+      rawUrl: 'https://app.example.com/detail/1',
+      title: 'Detail 1',
+    };
+    const navDiff = computeSnapshotDiff(nextSnap, navigatedSnap);
+    assert.equal(navDiff.mode, 'full');
+    assert.equal(navDiff.urlChanged, true);
+
+    // Compact snapshot includes interactive refs & WebMCP banner
+    const compact = formatCompactSnapshot(nextSnap);
+    assert.ok(compact.includes('@e1'));
+    assert.ok(compact.includes('@e3'));
+    assert.ok(compact.includes('search_items'));
   });
 });

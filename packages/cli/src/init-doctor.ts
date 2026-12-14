@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  AgentManager,
   ContextManager,
   ensureDefaultConfig,
   ensureDefaultPolicy,
@@ -13,7 +14,7 @@ import {
   type KurokoPaths,
   type PermissionMode,
 } from '@kuroko/core';
-import { detectBrowserExecutable } from '@kuroko/daemon';
+import { detectBrowserExecutable, LightpandaEngineAdapter } from '@kuroko/daemon';
 import {
   loadNodeSqlite,
   resolveHostChromeProfile,
@@ -27,12 +28,14 @@ export const CLAUDE_PERMISSION_SNIPPET = {
     allow: [
       'Bash(kuroko capabilities*)',
       'Bash(kuroko account list*)',
-      'Bash(kuroko account open *)',
       'Bash(kuroko get *)',
-      'Bash(kuroko browser snapshot*)',
-      'Bash(kuroko browser tabs*)',
-      'Bash(kuroko browser network*)',
-      'Bash(kuroko browser downloads*)',
+      'Bash(kuroko read *)',
+      'Bash(kuroko session list*)',
+      'Bash(kuroko session snap*)',
+      'Bash(kuroko session read*)',
+      'Bash(kuroko webmcp list*)',
+      'Bash(kuroko distill list*)',
+      'Bash(kuroko approvals*)',
     ],
     deny: [
       'Read(.env)',
@@ -41,6 +44,8 @@ export const CLAUDE_PERMISSION_SNIPPET = {
       'Write(~/.kuroko/policy.yaml)',
       'Edit(~/.kuroko/config.yaml)',
       'Write(~/.kuroko/config.yaml)',
+      'Edit(~/.kuroko/agents.json)',
+      'Write(~/.kuroko/agents.json)',
       'Read(~/.kuroko/vault.enc.json)',
       'Read(~/.kuroko/.vault-master.key)',
     ],
@@ -227,15 +232,15 @@ export async function runDoctor(paths: KurokoPaths): Promise<{ ok: boolean; chec
     return { ok: false, checks };
   }
 
-  // 3. Isolated browser executable
+  // 3. Isolated browser engines (Chromium + optional Lightpanda)
   try {
     const browser = detectBrowserExecutable(paths, config);
     checks.push({
       name: 'browser',
       ok: Boolean(browser),
       detail: browser
-        ? `${browser.name} [${browser.source}] at ${browser.executablePath}`
-        : 'No Chromium-based browser found (set browser.executable in config.yaml)',
+        ? `${browser.name} [${browser.source}] at ${browser.executablePath} (engine=${config.browser.engine}, ai_lite=${config.browser.ai_lite_mode}, stealth=${config.browser.stealth})`
+        : 'No Chromium-based browser found (run "kuroko browser install" or set browser.executable in config.yaml)',
     });
   } catch (err) {
     checks.push({
@@ -244,6 +249,26 @@ export async function runDoctor(paths: KurokoPaths): Promise<{ ok: boolean; chec
       detail: err instanceof Error ? err.message : String(err),
     });
   }
+
+  const lpAdapter = new LightpandaEngineAdapter();
+  const lpAvail = lpAdapter.detect(paths, config);
+  checks.push({
+    name: 'lightpanda',
+    ok: lpAvail.available,
+    detail: lpAvail.detail,
+  });
+
+  // 3b. Multi-Agent registry status
+  const agentsMgr = new AgentManager(paths);
+  const registeredAgents = agentsMgr.listPublic();
+  checks.push({
+    name: 'agents',
+    ok: true,
+    detail:
+      registeredAgents.length === 0
+        ? `0 registered agents (adaptive single-user mode: default-local; require_agent_token=${config.permissions.require_agent_token})`
+        : `${registeredAgents.length} registered agent(s): ${registeredAgents.map((a) => `${a.id}[${a.paused ? 'paused' : a.defaultPermission}]`).join(', ')}`,
+  });
 
   // 4. Vault health
   const vault = createVaultProvider(paths, config);
@@ -311,7 +336,12 @@ export async function runDoctor(paths: KurokoPaths): Promise<{ ok: boolean; chec
 
   return {
     ok: checks.every(
-      (c) => c.ok || c.name === 'host_bridge' || c.name === 'firefox_bridge' || c.name === 'mail',
+      (c) =>
+        c.ok ||
+        c.name === 'lightpanda' ||
+        c.name === 'host_bridge' ||
+        c.name === 'firefox_bridge' ||
+        c.name === 'mail',
     ),
     checks,
   };
