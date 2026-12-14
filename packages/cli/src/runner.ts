@@ -79,8 +79,9 @@ function quoteWindowsCmdLine(parts: string[]): string {
 }
 
 function normalizeCommandBasename(cmd: string): string {
-  return path
-    .basename(cmd.trim())
+  const normalized = cmd.trim().replace(/\\/g, '/');
+  return path.posix
+    .basename(normalized)
     .toLowerCase()
     .replace(/\.(exe|cmd|bat|com|ps1|sh)$/i, '');
 }
