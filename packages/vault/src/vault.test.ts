@@ -394,7 +394,8 @@ process.exit(1);
       assert.equal(ctrl.token.length, 64);
       assert.equal(ctrl.source, 'ephemeral-memory');
       assert.equal(verifyControlToken(ctrl.token, ctrl.token), true);
-      assert.equal(verifyControlToken(ctrl.token, `${ctrl.token.slice(0, -1)}0`), false);
+      const flippedLast = ctrl.token.endsWith('0') ? '1' : '0';
+      assert.equal(verifyControlToken(ctrl.token, `${ctrl.token.slice(0, -1)}${flippedLast}`), false);
       assert.equal(verifyControlToken(ctrl.token, undefined), false);
       assert.equal(verifyControlToken(ctrl.token, 'short'), false);
       // Verify no file inside tmp contains the plaintext control token

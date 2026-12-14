@@ -94,7 +94,7 @@ export class ApprovalQueue {
     timeoutMs?: number;
   }): ApprovalRequest {
     const id = `apr_${randomBytes(6).toString('hex')}`;
-    const ttl = Math.max(5_000, Math.min(30 * 60_000, options.timeoutMs ?? 120_000));
+    const ttl = Math.max(50, Math.min(30 * 60_000, options.timeoutMs ?? 120_000));
     const now = Date.now();
     const record: ApprovalRequest = {
       id,
@@ -137,6 +137,7 @@ export class ApprovalQueue {
       return Promise.resolve({ ...entry.record });
     }
     return new Promise<ApprovalRequest>((resolve) => {
+      entry.timer.ref();
       entry.waiters.push(resolve);
     });
   }
